@@ -1,0 +1,1531 @@
+From 968804fe1b4712b2bf5506dbc1e6f0b4128b252b Mon Sep 17 00:00:00 2001
+From: yizhuolin <yizhuolin@i-calorie.com>
+Date: Thu, 3 Dec 2026 17:43:06 +0800
+Subject: [PATCH 1/3] =?UTF-8?q?fix:=20=E7=A7=BB=E6=A4=8D=E7=BC=93=E5=AD=98?=
+ =?UTF-8?q?=E7=A8=B3=E5=AE=9A=E6=80=A7=E8=A1=A5=E4=B8=81=E5=88=B0=20v0.1.5?=
+ =?UTF-8?q?490?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+把 0.1.4777-cache.3 的本地补丁三方合并到 v0.1.5490（版本 0.1.5490-cache.3）。
+
+已移植：
+- 回复边界：savedSession/shelfEntry 增加 originLine/originMsg；shelve、
+  cutBehind、retryBranch、branchAt 记录边界；startRun 在后缀恰为完整
+  nextTurn 时给首条输入带 uuid 并设 backLine/backMsg；copyBranch 抽出。
+  保留上游 lean、lines/lineSeq（keptLines/linesIn/inherit）和 startRun 的
+  replayed 与后缀长度守卫。
+- messageParts 忽略单独的并行提示 system 块（claudeParallelNotice）。
+- cleanClaudeEnvTTL 设 CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off。
+- retire 保留最新会话键；readOutput 的 schema 续接只认 end_turn/tool_use。
+- 历史输出上限：claude_output_limit.go、guard maxTokens、tap.js 限制主请求。
+
+丢弃：internal/provider/group.go 的 codexOwnHidden 放行及其测试、
+gateway-routing.md 对应段落（上游仍按设计不让组含 codex-auto-review，
+审批由 codexReviewAfter 改路由；实测 0.1.5490 审批正常）。
+
+测试夹具：上游新增的 continuing（claude_tool_result_text_test.go）手工建
+run，不经 startRun，按旧补丁对其他夹具的做法，用请求的 max_tokens 设
+outputLimit/outputStart；否则 setOutputLimit 向不回控制请求的替身发
+apply_flag_settings，10 个 hook/task/tool-list 通知测试超时。
+
+已跑（Mac，隔离 HOME/PATH）：go vet 三个包通过；claudetui、provider
+整包通过；补丁带/改的 19 个 gateway 测试通过；gateway -run
+'Claude|Tap|Shelf|Shelve|Subscription' 492 过 1 败，败的
+TestClaudeCodeTemporaryAuthErrorIsAskedAgain 在未改的 v0.1.5490 同样败、
+单独跑通过。Linux amd64：go build ./...、go vet 改动包通过。
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ docs/subsystems/claude-subscription-bridge.md |  50 +++
+ internal/claudetui/tap.js                     |  13 +-
+ internal/claudetui/tap_output_test.go         |  74 +++++
+ internal/gateway/claude_branch_origin_test.go | 107 +++++++
+ internal/gateway/claude_local_cache_test.go   | 302 ++++++++++++++++++
+ internal/gateway/claude_lost_media.go         |   7 +
+ internal/gateway/claude_output_limit.go       |  72 +++++
+ internal/gateway/claude_output_limit_test.go  | 181 +++++++++++
+ internal/gateway/claude_persist.go            |   6 +-
+ internal/gateway/claude_resume_test.go        |   1 +
+ internal/gateway/claude_subscription.go       | 145 ++++++---
+ .../gateway/claude_subscription_remap_test.go |   1 +
+ .../claude_subscription_rewind_test.go        |  57 +++-
+ internal/gateway/claude_subscription_test.go  |  11 +-
+ .../gateway/claude_tool_result_text_test.go   |   5 +-
+ internal/gateway/claude_tui_effort_test.go    |   2 +-
+ internal/gateway/claude_tui_guard_test.go     |  12 +-
+ 17 files changed, 998 insertions(+), 48 deletions(-)
+ create mode 100644 internal/claudetui/tap_output_test.go
+ create mode 100644 internal/gateway/claude_branch_origin_test.go
+ create mode 100644 internal/gateway/claude_local_cache_test.go
+ create mode 100644 internal/gateway/claude_output_limit.go
+ create mode 100644 internal/gateway/claude_output_limit_test.go
+
+diff --git a/docs/subsystems/claude-subscription-bridge.md b/docs/subsystems/claude-subscription-bridge.md
+index e8a5fa93f3e94f8ea2dae100b5f1d0cc093fea79..07df2d9b1bb36b375fb25f0ba1407575bb3418a5 100644
+--- a/docs/subsystems/claude-subscription-bridge.md
++++ b/docs/subsystems/claude-subscription-bridge.md
+@@ -3210,3 +3210,53 @@ isn't found) replays the conversation once as one message, with a cache
+ miss. The remote Claude Code adds its own system prompt (about 1K tokens,
+ cached) beside the caller's, which the Short Claude system prompt setting
+ (`claudeLeanPrompt`) removes (Tossipe on X).
++
++## Native branch origin continuity (0.1.3917-cache.3)
++
++Native whole-turn branches and restored sessions preserve the reply boundary
++before their first input (`savedSession.originLine/originMsg`). `startRun`
++records that input's UUID and parent conversation only when the supplied suffix
++is the complete `nextTurn`. Repeated side questions, retries during the branch's
++first turn, and a later main request therefore reuse the native prefix instead
++of rebuilding a transcript. The shelf persists this boundary across restarts;
++`cutBehind` replaces it with the boundary before the omitted side question.
++Tool-result branches and synthetic transcript replays do not gain a whole-turn
++rollback marker. Print restores also send a real first-input UUID for cancellation
++rewind; old shelf records without native boundaries retain their prior fallback.
++`claude_branch_origin_test.go` and `TestClaudeFirstRestoredTurnGivenUpOnIsRewound`
++exercise these paths.
++
++## Local cache continuity patches (0.1.3917-cache.1)
++
++`retire` retains the latest conversation key, including repeated identical keys,
++for sibling requests using another model. Older ancestors still retire.
++`messageParts` ignores only the exact standalone system Text block named
++`claudeParallelNotice` when matching history; current prompt rendering is unchanged.
++`cleanClaudeEnvTTL` sets `CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off` to keep a changing
++countdown out of the bridge's prompt, while preserving the selected cache TTL
++and `claudeRunEnv` feature-flag behavior. Regression coverage is in
++`claude_local_cache_test.go`.
++
++## Client output limits (local patch, 2026-11-17)
++
++The Claude subscription bridge preserves `Request.MaxTokens` on every new
++run, user turn, and tool-result handoff. `claudeOutputStart` sets
++`CLAUDE_CODE_MAX_OUTPUT_TOKENS`; an operator's lower inherited limit still
++wins. Print runs update that variable through acknowledged
++`apply_flag_settings`. Interactive runs also carry the current limit in
++the guard file; the tap lowers only main requests, retaining Claude Code's
++own smaller model/context limit and keeping enabled thinking below the cap.
++Guard metadata never enters the safety extra body.
++
++An interactive run cannot raise a limit already baked into its startup
++environment. Raising above that cap, removing it, or changing it without a
++live tap starts another run, using a saved-session branch where available.
++Lower caps with a live tap reuse the process. Omitting a client limit restores
++the inherited setting, not the previous turn's cap. A failed control update
++never continues a turn under stale settings.
++
++The cap applies to each upstream model response. Internal multi-request work
++(e.g. web search) may report cumulative usage above it. A cap is not a time
++limit and can end a reply before useful text, especially at maximum effort.
++Tests: `TestClaudeOutputLimit*`, `TestTapCapsOnlyMainOutput`, and existing
++effort, safeguard, saved-session and truncation regressions.
+diff --git a/internal/claudetui/tap.js b/internal/claudetui/tap.js
+index 0453ffb69cb2f40d9ea39518b4f053142ff3839a..fff00fbb9499b6c2204b0ea0880ab6d54a21ea80 100644
+--- a/internal/claudetui/tap.js
++++ b/internal/claudetui/tap.js
+@@ -81,7 +81,7 @@
+     if (!now || typeof now !== "object") return body;
+     // the file is the extra body Claude Code is to send, and the effort
+     // beside it, which is no field of a request
+-    const { effort, ...extra } = now;
++    const { effort, maxTokens, ...extra } = now;
+     const level = main && typeof effort === "string" ? effort : "";
+     const safeguards = carries && "safeguards" in extra;
+     if (!safeguards && !main) return body;
+@@ -106,7 +106,7 @@
+       // it, and Linux refuses to start one with a variable over 128KiB
+       // (#6848). A larger file's safeguards are put in each request
+       // here, over the variable's stand-in
+-      const env = effort === undefined ? text : JSON.stringify(extra);
++      const env = effort === undefined && maxTokens === undefined ? text : JSON.stringify(extra);
+       if (env.length <= envValueMax && process.env.CLAUDE_CODE_EXTRA_BODY !== env) process.env.CLAUDE_CODE_EXTRA_BODY = env;
+       if (JSON.stringify(req.safeguards) !== JSON.stringify(extra.safeguards)) {
+         req.safeguards = extra.safeguards;
+@@ -118,6 +118,15 @@
+       req.output_config = { ...(req.output_config || {}), effort: level };
+       changed = true;
+     }
++    if (main && Number.isSafeInteger(maxTokens) && maxTokens > 0 && req.max_tokens > maxTokens) {
++      req.max_tokens = maxTokens;
++      if (req.thinking && req.thinking.type === "enabled" && req.thinking.budget_tokens >= maxTokens) {
++        req.thinking = maxTokens > 1024
++          ? { ...req.thinking, budget_tokens: maxTokens - 1 }
++          : { type: "disabled" };
++      }
++      changed = true;
++    }
+     return changed ? JSON.stringify(req) : body;
+   };
+   // read tells each event of stream s, then its end: cut when it broke
+diff --git a/internal/claudetui/tap_output_test.go b/internal/claudetui/tap_output_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cca644eb2654acba8c4ee052c82e49caaab2d32
+--- /dev/null
++++ b/internal/claudetui/tap_output_test.go
+@@ -0,0 +1,74 @@
++package claudetui
++
++import (
++	"encoding/json"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestTapCapsOnlyMainOutput(t *testing.T) {
++	const js = `const fs = require("fs");
++const guard = process.argv[process.argv.length - 1];
++const url = "https://api.anthropic.com/v1/messages?beta=true";
++const s = new Bun.FetchSession();
++(async () => {
++  for (const [cap, native, budget, kind] of [[32000,128000,64000,"main"],[16000,128000,0,"main"],[64000,128000,0,"main"],[64000,8000,0,"main"],[0,128000,0,"main"],[32,128000,64000,"main"],[100,128000,0,"title"]]) {
++    fs.writeFileSync(guard, JSON.stringify({ maxTokens: cap, effort: "high", safeguards: [] }));
++    await s.fetch(url, { method: "POST", headers: { "x-claude-code-request-class": kind }, body: JSON.stringify({ model: "m", messages: [{role:"user",content:"hi"}], max_tokens: native, thinking: budget ? {type:"enabled",budget_tokens:budget} : {type:"adaptive"}, safeguards: [] }) });
++  }
++  console.log(JSON.stringify({env: process.env.CLAUDE_CODE_EXTRA_BODY}));
++})();`
++	for _, rt := range []string{"bun", "node"} {
++		t.Run(rt, func(t *testing.T) {
++			bin, err := exec.LookPath(rt)
++			if err != nil {
++				t.Skip(rt + " unavailable")
++			}
++			dir := t.TempDir()
++			for name, content := range map[string]string{"stub.js": guardStub, "tap.js": string(tapJS), "main.js": js} {
++				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			pre := "--preload"
++			if rt == "node" {
++				pre = "-r"
++			}
++			guard := filepath.Join(dir, "guard.json")
++			cmd := exec.Command(bin, pre, filepath.Join(dir, "stub.js"), pre, filepath.Join(dir, "tap.js"), filepath.Join(dir, "main.js"), guard)
++			cmd.Env = append(os.Environ(), tapEnv+"="+filepath.Join(dir, "tap.jsonl"), GuardEnv+"="+guard)
++			out, err := cmd.CombinedOutput()
++			if err != nil {
++				t.Fatalf("%v: %s", err, out)
++			}
++			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
++			want := []int{32000, 16000, 64000, 8000, 128000, 32, 128000}
++			if len(lines) != len(want)+1 {
++				t.Fatalf("unexpected requests: %s", out)
++			}
++			for i, cap := range want {
++				var line struct{ Body string }
++				var req struct {
++					Max      int `json:"max_tokens"`
++					Thinking struct {
++						Type   string
++						Budget int `json:"budget_tokens"`
++					}
++				}
++				if json.Unmarshal([]byte(lines[i]), &line) != nil || json.Unmarshal([]byte(line.Body), &req) != nil || req.Max != cap {
++					t.Fatalf("request %d: %s; want max_tokens %d", i, lines[i], cap)
++				}
++				if i == 0 && req.Thinking.Budget != 31999 || i == 5 && req.Thinking.Type != "disabled" {
++					t.Fatalf("thinking budget invalid under cap: %s", line.Body)
++				}
++			}
++			var last struct{ Env string }
++			if json.Unmarshal([]byte(lines[len(want)]), &last) != nil || last.Env != `{"safeguards":[]}` {
++				t.Fatalf("guard metadata leaked into extra body: %s", lines[len(want)])
++			}
++		})
++	}
++}
+diff --git a/internal/gateway/claude_branch_origin_test.go b/internal/gateway/claude_branch_origin_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..114494540a49543a86225c4dabcccf7841739b75
+--- /dev/null
++++ b/internal/gateway/claude_branch_origin_test.go
+@@ -0,0 +1,107 @@
++package gateway
++
++import (
++	"net/http/httptest"
++	"regexp"
++	"strings"
++	"testing"
++)
++
++func TestClaudeRepeatedSideQuestionsKeepNativePrefix(t *testing.T) {
++	for _, mode := range []string{"live", "shelf-before-side", "shelf-behind", "shelf-branch", "restart", "tool", "retry-tool"} {
++		t.Run(mode, func(t *testing.T) { repeatedSideQuestions(t, mode) })
++	}
++}
++
++func repeatedSideQuestions(t *testing.T, mode string) {
++	h := newPrefixHarness(t)
++	h.interactive()
++	logs := keepLog(t)
++	tools := `"tools":` + prefixTools + `,`
++	first, _ := h.ask(tools, `[`+rmsg("user", "fix the bug")+`]`)
++	pid := answerPID(t, first)
++	conv := rmsg("user", "fix the bug") + `,` + rmsg("assistant", first) + `,` + rmsg("user", "and the tests")
++	second, _ := h.ask(tools, `[`+conv+`]`)
++	conv += `,` + rmsg("assistant", second)
++	if mode == "shelf-before-side" {
++		shelvePrefixRuns(t, h)
++	}
++	if mode == "restart" {
++		h.s.subscription.abortAll()
++		h.srv.Close()
++		h.s = New()
++		h.srv = httptest.NewServer(h.s.Handler())
++		t.Cleanup(h.srv.Close)
++		t.Cleanup(h.s.subscription.abortAll)
++		t.Setenv("MAGPIE_ADDR", h.srv.Listener.Addr().String())
++	}
++	got, _ := h.ask(tools, `[`+conv+`,`+rmsg("user", suggestionMode)+`]`)
++	want := "pid " + pid + " had 0 turn 3"
++	if mode == "shelf-before-side" || mode == "restart" {
++		want = "pid " + answerPID(t, got) + " had 4 turn 1"
++	}
++	if got != want {
++		t.Fatalf("first side question: %q", got)
++	}
++	if mode == "shelf-behind" {
++		shelvePrefixRuns(t, h)
++	}
++	// Both side requests fork from the same client-visible reply.
++	question := suggestionMode + " second side question"
++	if strings.HasSuffix(mode, "tool") {
++		question += " CALLTOOL"
++	}
++	side, body := h.ask(tools, `[`+conv+`,`+rmsg("user", question)+`]`)
++	if mode == "retry-tool" {
++		firstID := regexp.MustCompile(`toolu_R\d+_\d+`).FindString(body)
++		side, body = h.ask(tools, `[`+conv+`,`+rmsg("user", question)+`]`)
++		if firstID == "" || strings.Contains(body, firstID) {
++			t.Fatal("the retry did not branch from the busy first turn")
++		}
++	}
++	if strings.HasSuffix(mode, "tool") {
++		id := regexp.MustCompile(`toolu_R\d+_\d+`).FindString(body)
++		if id == "" {
++			t.Fatal("the branch made no tool call")
++		}
++		call := `{"role":"assistant","content":[{"type":"tool_use","id":"` + id + `","name":"read","input":{}}]}`
++		result := `{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + id + `","content":"done"}]}`
++		side, _ = h.ask(tools, `[`+conv+`,`+rmsg("user", question)+`,`+call+`,`+result+`]`)
++	}
++	branch := answerPID(t, side)
++	want = "pid " + branch + " had 4 turn 1"
++	if strings.HasSuffix(mode, "tool") {
++		want += " call answered"
++	}
++	if branch == pid || side != want {
++		t.Fatalf("second side question lost native prefix already: %q\n%s", side, logs.String())
++	}
++	if mode == "shelf-branch" {
++		shelvePrefixRuns(t, h)
++	}
++	next, _ := h.ask(tools, `[`+conv+`,`+rmsg("user", "now summarize the conversation")+`]`)
++	nextPID := answerPID(t, next)
++	if next != "pid "+nextPID+" had 4 turn 1" || strings.Contains(logs.String(), "from a transcript of it") {
++		t.Fatalf("after two side questions lost the four-line native prefix: got %q; want native prefix, not a rebuilt transcript\n%s", next, logs.String())
++	}
++}
++
++func shelvePrefixRuns(t *testing.T, h *prefixHarness) {
++	t.Helper()
++	b := h.s.subscription
++	var drop []*subscriptionRun
++	b.mu.Lock()
++	for key, run := range b.idle {
++		b.shelve(run)
++		delete(b.idle, key)
++		run.idleKey = ""
++		drop = append(drop, run)
++	}
++	b.mu.Unlock()
++	if len(drop) != 1 {
++		t.Fatalf("want one idle run to shelve, got %d", len(drop))
++	}
++	for _, run := range drop {
++		run.abort()
++	}
++}
+diff --git a/internal/gateway/claude_local_cache_test.go b/internal/gateway/claude_local_cache_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..71ca84493a55afb1cac8de64e560321cc7929cb4
+--- /dev/null
++++ b/internal/gateway/claude_local_cache_test.go
+@@ -0,0 +1,302 @@
++package gateway
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/yetone/magpie/internal/provider"
++)
++
++// Claude Code 2.1.304 adds this separate system text block to one request,
++// then replays that message with only the preceding notice on the next.
++const transientParallelNotice = "First privately list what you need next; then request every item that doesn't depend on another's result in this one response."
++
++func parallelNoticeMessage(text string, tip bool) string {
++	if tip {
++		return fmt.Sprintf(`{"role":"system","content":[{"type":"text","text":%q},{"type":"text","text":%q}]}`, text, transientParallelNotice)
++	}
++	return fmt.Sprintf(`{"role":"system","content":%q}`, text)
++}
++
++func TestClaudeTransientNoticeHistory(t *testing.T) {
++	before := parsed(t, `{"model":"m","messages":[`+user("task")+`,`+parallelNoticeMessage("notice", true)+`]}`)
++	after := parsed(t, `{"model":"m","messages":[`+user("task")+`,`+parallelNoticeMessage("notice", false)+`]}`)
++	r := &subscriptionRun{}
++	r.heard(before.Messages)
++	if !r.follows(after.Messages) {
++		t.Fatal("removing only the transient system block discarded the run")
++	}
++	// Every ordinary lookup must agree, not only follows after exact IDs match.
++	if historyKey(before.Messages) != historyKey(after.Messages) ||
++		turnKey("owner", before, before.Messages) != turnKey("owner", after, after.Messages) ||
++		!reflect.DeepEqual(heardRuns(before.Messages, true), heardRuns(after.Messages, true)) {
++		t.Fatal("history lookups disagree about the transient block")
++	}
++	before.Messages = append(before.Messages, Message{Role: "assistant", Parts: []Part{{Kind: Text, Text: "done"}}})
++	after.Messages = append(after.Messages, Message{Role: "assistant", Parts: []Part{{Kind: Text, Text: "done"}}})
++	if !reflect.DeepEqual(conversationKeys("owner", before.Messages), conversationKeys("owner", after.Messages)) {
++		t.Fatal("remapped calls cannot find the conversation")
++	}
++	if !newLooseTurn("owner", before, before.Messages, true).rewrote(newLooseTurn("owner", after, after.Messages, false)) {
++		t.Fatal("loose lookup lost the same conversation")
++	}
++	if turnKey("other", after, after.Messages) == turnKey("owner", before, before.Messages) {
++		t.Fatal("normalization crossed account ownership")
++	}
++	// History matching does not remove the reminder from the current prompt.
++	blocks, err := renderClaudePrompt(before)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, _ := json.Marshal(blocks)
++	if !strings.Contains(string(b), transientParallelNotice) {
++		t.Fatal("the current request lost the reminder")
++	}
++}
++
++func TestClaudeTransientNoticeKeepsOtherHistory(t *testing.T) {
++	for _, role := range []string{"user", "assistant", "developer", "tool"} {
++		t.Run(role, func(t *testing.T) {
++			r := &subscriptionRun{}
++			r.heard([]Message{{Role: role, Parts: []Part{{Kind: Text, Text: "keep"}, {Kind: Text, Text: transientParallelNotice}}}})
++			if r.follows([]Message{{Role: role, Parts: []Part{{Kind: Text, Text: "keep"}}}}) {
++				t.Fatal("dropped meaningful text outside a system notice")
++			}
++		})
++	}
++	for name, text := range map[string]string{
++		"extra instruction": transientParallelNotice + " Do not deploy.",
++		"embedded suffix":   "Do not deploy.\n" + transientParallelNotice,
++		"quoted":            `"` + transientParallelNotice + `"`,
++		"different wording": strings.Replace(transientParallelNotice, "privately", "publicly", 1),
++		"padded":            " " + transientParallelNotice,
++	} {
++		t.Run(name, func(t *testing.T) {
++			r := &subscriptionRun{}
++			r.heard([]Message{{Role: "system", Parts: []Part{{Kind: Text, Text: "keep"}, {Kind: Text, Text: text}}}})
++			if r.follows([]Message{{Role: "system", Parts: []Part{{Kind: Text, Text: "keep"}}}}) {
++				t.Fatal("dropped more than the exact standalone notice")
++			}
++		})
++	}
++	base := `{"model":"m","messages":[` + user("task") + `,` + parallelNoticeMessage("notice", true) + `,` + remapCalls(`c={"path":"a"}`) + `,` + remapResults("c=result") + `]}`
++	r := &subscriptionRun{}
++	r.heard(parsed(t, base).Messages)
++	without := strings.Replace(base, parallelNoticeMessage("notice", true), parallelNoticeMessage("notice", false), 1)
++	for name, body := range map[string]string{
++		"user edit":        strings.Replace(without, `"task"`, `"other task"`, 1),
++		"other notice":     strings.Replace(without, `"notice"`, `"other notice"`, 1),
++		"tool result edit": strings.Replace(without, `"result"`, `"other result"`, 1),
++	} {
++		t.Run(name, func(t *testing.T) {
++			if r.follows(parsed(t, body).Messages) {
++				t.Fatal("transient notice masked another historical change")
++			}
++		})
++	}
++	tool := &subscriptionRun{}
++	tool.heard([]Message{{Role: "system", Parts: []Part{{Kind: ToolResult, CallID: "c", Text: transientParallelNotice}}}})
++	if tool.follows([]Message{{Role: "system", Parts: []Part{{Kind: ToolResult, CallID: "c", Text: ""}}}}) {
++		t.Fatal("tool output mistaken for a text notice")
++	}
++}
++
++func TestClaudeTransientNoticeToolResultsKeepRun(t *testing.T) {
++	for _, id := range []string{"toolu_a", "TU-a"} {
++		t.Run(id, func(t *testing.T) {
++			h := newRemapHarness(t)
++			var waiter chan mcpToolResult
++			h.first = func(run *subscriptionRun, _ *Request) {
++				waiter = h.calls(run, false, shownCall{"toolu_a", "read", `{"path":"a"}`})[0]
++			}
++			h.ask(user("read a"), parallelNoticeMessage("notice", true))
++			run := h.started[0]
++			h.first = nil
++			done := make(chan string, 1)
++			go func() {
++				result := resultOf(t, waiter)
++				h.says(run, "continued")
++				done <- result
++			}()
++			t.Cleanup(func() {
++				h.b.abortAll()
++				if result := <-done; result != "A" {
++					t.Errorf("original run received %q, want A", result)
++				}
++			})
++			got := h.ask(user("read a"), parallelNoticeMessage("notice", false), remapCalls(id+`={"path":"a"}`), remapResults(id+"=A"))
++			if len(got) != 1 || got[0] != "text continued" || h.runs() != 1 {
++				t.Fatalf("removing the notice rebuilt the conversation: %v, %d runs", got, h.runs())
++			}
++		})
++	}
++}
++
++func TestClaudeTransientNoticeNextTurnKeepsRun(t *testing.T) {
++	h := newReplyHarness(t, "done")
++	h.send("rules", []string{"read"}, user("task"), parallelNoticeMessage("notice", true))
++	h.send("rules", []string{"read"}, user("task"), parallelNoticeMessage("notice", false), assistant("done"), user("more"))
++	if len(h.runs()) != 1 || !strings.Contains(h.toldLast(), "more") || strings.Contains(h.toldLast(), "task") {
++		t.Fatal("next turn started anew or replayed the old task")
++	}
++}
++
++func TestClaudeSiblingModelKeepsTheOriginalRun(t *testing.T) {
++	h := newRewindHarness(t, "ok")
++	ask := func(model, msgs string) string {
++		t.Helper()
++		body := strings.Replace(h.body(msgs), "claude-sonnet-5", model, 1)
++		rec := httptest.NewRecorder()
++		var u Usage
++		if code, msg := h.s.serveClaudeSubscription(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)), provider.Anthropic, h.p, model, []byte(body), &u); code != 200 {
++			t.Fatalf("%d %s", code, msg)
++		}
++		var res struct {
++			Content []struct{ Text string } `json:"content"`
++		}
++		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || len(res.Content) == 0 {
++			t.Fatalf("no answer: %s (%v)", rec.Body, err)
++		}
++		return res.Content[0].Text
++	}
++	conv := rmsg("user", "fix the original task")
++	first := ask("claude-opus-5-5", `[`+conv+`]`)
++	conv += `,` + rmsg("assistant", first)
++	side := ask("claude-haiku-5-5", `[`+conv+`,`+rmsg("user", "HAIKU_ONLY side question")+`]`)
++	if pidOf(t, side) == pidOf(t, first) {
++		t.Fatalf("the other model used the original run: %q", side)
++	}
++	next := ask("claude-opus-5-5", `[`+conv+`,`+rmsg("user", "Stop hook feedback: continue the original task")+`]`)
++	if next != "pid "+pidOf(t, first)+" turn 2" {
++		t.Fatalf("the original conversation lost its Opus run: first %q, next %q\n%s", first, next, h.read())
++	}
++	var told string
++	for _, line := range h.lines() {
++		b, _ := json.Marshal(line)
++		if line["type"] == "user" && strings.Contains(string(b), "Stop hook feedback") {
++			told = string(b)
++		}
++	}
++	if told == "" || strings.Contains(told, "HAIKU_ONLY") || strings.Contains(told, side) || strings.Contains(told, "fix the original task") {
++		t.Fatalf("the next Opus turn was told more than its new message: %s", told)
++	}
++}
++
++func TestClaudeRetireKeepsTheShelvedFrontier(t *testing.T) {
++	b := idleTestBridge()
++	msg := func(role, text string) Message {
++		return Message{Role: role, Parts: []Part{{Kind: Text, Text: text}}}
++	}
++	msgs := []Message{msg("user", "one"), msg("assistant", "first"), msg("user", "two"), msg("assistant", "second"), msg("user", "side question")}
++	keys := conversationKeys("owner", msgs)
++	dir := t.TempDir()
++	for _, entry := range []struct{ key, owner, conv string }{
++		{"ancestor", "owner", keys[0]},
++		{"frontier", "owner", keys[1]},
++		{"other-owner", "other", keys[0]},
++	} {
++		if err := os.WriteFile(filepath.Join(dir, entry.key+".jsonl"), []byte("saved session"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		b.shelf[entry.key] = &savedSession{owner: entry.owner, conv: entry.conv, session: entry.key, sessions: []string{dir}}
++	}
++	// No assistant reply means there is no retirement frontier yet.
++	b.retire("owner", &Request{})
++	b.retire("owner", &Request{Messages: msgs[:1], Tools: []Tool{{Name: "read"}}})
++	if len(b.shelf) != 3 {
++		t.Fatalf("retired saved sessions without a reply: %d left", len(b.shelf))
++	}
++	b.retire("owner", &Request{Messages: msgs, Tools: []Tool{{Name: "read"}}})
++	for _, key := range []string{"frontier", "other-owner"} {
++		if b.shelf[key] == nil || !b.shelf[key].saved() {
++			t.Errorf("retired %s saved session", key)
++		}
++	}
++	if b.shelf["ancestor"] != nil {
++		t.Error("kept an older ancestor on the shelf")
++	}
++	if _, err := os.Stat(filepath.Join(dir, "ancestor.jsonl")); !os.IsNotExist(err) {
++		t.Errorf("ancestor session file remains: %v", err)
++	}
++	// Once a later reply is in the request, the old frontier is an ancestor.
++	b.retire("owner", &Request{Messages: append(msgs, msg("assistant", "side reply"), msg("user", "next")), Tools: []Tool{{Name: "read"}}})
++	if b.shelf["frontier"] != nil {
++		t.Error("kept a frontier after the conversation moved beyond it")
++	}
++	if _, err := os.Stat(filepath.Join(dir, "frontier.jsonl")); !os.IsNotExist(err) {
++		t.Errorf("former frontier session file remains: %v", err)
++	}
++	if b.shelf["other-owner"] == nil || !b.shelf["other-owner"].saved() {
++		t.Error("retired another owner's saved session")
++	}
++}
++
++func TestClaudeRetireKeepsTheRepeatedFrontier(t *testing.T) {
++	for _, kind := range []Kind{Text, Thinking} {
++		t.Run(string(kind), func(t *testing.T) {
++			b := idleTestBridge()
++			msgs := []Message{
++				{Role: "user", Parts: []Part{{Kind: Text, Text: "one"}}},
++				{Role: "assistant", Parts: []Part{{Kind: Text, Text: "first"}}},
++				{Role: "user", Parts: []Part{{Kind: Text, Text: "two"}}},
++				{Role: "assistant", Parts: []Part{{Kind: Text, Text: "second"}}},
++			}
++			keys := conversationKeys("owner", msgs)
++			// Empty text and thinking-only replies add no normalized words.
++			part := Part{Kind: kind}
++			if kind == Thinking {
++				part.Text = "hidden reasoning"
++			}
++			msgs = append(msgs, Message{Role: "assistant", Parts: []Part{part}}, Message{Role: "assistant"})
++			msgs = append(msgs, Message{Role: "user", Parts: []Part{{Kind: Text, Text: "side question"}}})
++			if repeated := conversationKeys("owner", msgs); len(repeated) != 4 || repeated[1] != repeated[2] || repeated[2] != repeated[3] {
++				t.Fatalf("fixture does not repeat the frontier: %v", repeated)
++			}
++			dir := t.TempDir()
++			for i, key := range []string{"ancestor", "frontier"} {
++				b.idle[key] = &subscriptionRun{bridge: b, idleKey: key, convKey: keys[i]}
++				owner := "owner"
++				b.idle[key].owner.Store(&owner)
++				if err := os.WriteFile(filepath.Join(dir, key+".jsonl"), []byte("saved session"), 0o600); err != nil {
++					t.Fatal(err)
++				}
++				b.shelf[key] = &savedSession{owner: "owner", conv: keys[i], session: key, sessions: []string{dir}}
++			}
++			ancestor, frontier := b.idle["ancestor"], b.idle["frontier"]
++			b.retire("owner", &Request{Messages: msgs, Tools: []Tool{{Name: "read"}}})
++			if b.idle["frontier"] != frontier || frontier.closed {
++				t.Error("retired the live run at the repeated frontier")
++			}
++			if saved := b.shelf["frontier"]; saved == nil || !saved.saved() {
++				t.Error("retired the saved session at the repeated frontier")
++			}
++			if b.idle["ancestor"] != nil || !ancestor.closed || b.shelf["ancestor"] != nil {
++				t.Error("kept a genuine older ancestor")
++			}
++			if _, err := os.Stat(filepath.Join(dir, "ancestor.jsonl")); !os.IsNotExist(err) {
++				t.Errorf("older ancestor session file remains: %v", err)
++			}
++		})
++	}
++}
++
++func TestClaudeLocalReminderStable(t *testing.T) {
++	joined := strings.Join(cleanClaudeEnv([]string{"CLAUDE_CODE_TOTAL_TOKENS_REMINDER=countdown"}), "\n")
++	if strings.Contains(joined, "=countdown") || !strings.Contains(joined, "CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off") {
++		t.Fatal("dynamic reminder was not disabled")
++	}
++}
++
++func TestClaudeLocalReminderKeepsRunTTL(t *testing.T) {
++	env := claudeRunEnv([]string{"CLAUDE_CODE_TOTAL_TOKENS_REMINDER=countdown"}, "5m")
++	joined := strings.Join(env, "\n")
++	if strings.Contains(joined, "=countdown") || !strings.Contains(joined, "CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off") || !strings.Contains(joined, "CLAUDE_CODE_PROMPT_CACHE_TTL=5m") {
++		t.Fatal("run environment lost stable reminder or selected TTL")
++	}
++}
+diff --git a/internal/gateway/claude_lost_media.go b/internal/gateway/claude_lost_media.go
+index 7724aef5f56c98b91adc4673ec615bbb3cdbc7fa..1d48ad3c6fb637d96922dfd20b73e1f01e029340 100644
+--- a/internal/gateway/claude_lost_media.go
++++ b/internal/gateway/claude_lost_media.go
+@@ -33,6 +33,10 @@ type wordPart struct {
+ 	media int
+ }
+ 
++// Claude Code 2.1.304 adds this standalone system block only to the current
++// request. Its removal from replayed history must not discard the live run.
++const claudeParallelNotice = "First privately list what you need next; then request every item that doesn't depend on another's result in this one response."
++
+ // messageParts is each message's parts as hashMessages reads them, those
+ // with no words left out. A call is told by its place among the
+ // conversation's calls, and a result by the call it answers.
+@@ -41,6 +45,9 @@ func messageParts(msgs []Message) [][]wordPart {
+ 	n, calls := 0, map[string]int{} // a call's id → its place
+ 	for i, m := range msgs {
+ 		for _, p := range m.Parts {
++			if m.Role == "system" && p.Kind == Text && p.Text == claudeParallelNotice {
++				continue
++			}
+ 			var s string
+ 			media := 0
+ 			switch p.Kind {
+diff --git a/internal/gateway/claude_output_limit.go b/internal/gateway/claude_output_limit.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5e6fd62a03977e3403b7bb717b42381ac19502b
+--- /dev/null
++++ b/internal/gateway/claude_output_limit.go
+@@ -0,0 +1,72 @@
++package gateway
++
++import (
++	"errors"
++	"fmt"
++	"strconv"
++	"strings"
++)
++
++const claudeOutputEnv = "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
++
++var errClaudeOutputRestart = errors.New("Claude Code must restart to change its output limit")
++
++// A caller's limit may lower the operator's limit, never raise it.
++func claudeOutputLimit(asked int, inherited string) int {
++	base, _ := strconv.Atoi(inherited)
++	if asked <= 0 {
++		return max(base, 0)
++	}
++	if base > 0 {
++		return min(asked, base)
++	}
++	return asked
++}
++
++func claudeOutputStart(env []string, asked int) ([]string, string, int) {
++	var inherited string
++	for _, e := range env {
++		if v, ok := strings.CutPrefix(e, claudeOutputEnv+"="); ok {
++			inherited = v
++		}
++	}
++	limit := claudeOutputLimit(asked, inherited)
++	if asked > 0 {
++		env = append(env, claudeOutputEnv+"="+strconv.Itoa(limit))
++	}
++	return env, inherited, limit
++}
++
++// setOutputLimit runs before every user turn and tool-result handoff.
++// settingsMu is held, including while the CLI acknowledges its new env.
++func (r *subscriptionRun) setOutputLimit(asked int) error {
++	limit := claudeOutputLimit(asked, r.outputDefault)
++	if limit == r.outputLimit {
++		return nil
++	}
++	if r.tui {
++		// The tap can lower a request already built by Claude Code. It
++		// cannot undo an earlier env cap without overriding native limits.
++		if !r.guardLive() || r.outputStart > 0 && (limit == 0 || limit > r.outputStart) {
++			return errClaudeOutputRestart
++		}
++		effort := r.effort
++		if effort == r.ownEffort {
++			effort = ""
++		}
++		if err := writeGuard(r.guard, guardBody(r.safeguards, effort, limit)); err != nil {
++			return fmt.Errorf("could not update Claude Code's output limit: %w", err)
++		}
++	} else {
++		value := r.outputDefault
++		if asked > 0 {
++			value = strconv.Itoa(limit)
++		}
++		if err := r.cliControl(map[string]any{"subtype": "apply_flag_settings", "settings": map[string]any{
++			"env": map[string]string{claudeOutputEnv: value}}}); err != nil {
++			return err
++		}
++	}
++	r.outputLimit = limit
++	return nil
++}
+diff --git a/internal/gateway/claude_output_limit_test.go b/internal/gateway/claude_output_limit_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..73c39fc6692e9a2112dafd92981613088ac2c6ad
+--- /dev/null
++++ b/internal/gateway/claude_output_limit_test.go
+@@ -0,0 +1,181 @@
++package gateway
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestClaudeOutputLimitTUITurns(t *testing.T) {
++	log := guardClaude(t)
++	s := guardServer(t)
++	conv := rmsg("user", "hi")
++	limits := []int{32000, 16000, 24000, 64000, 0}
++	for _, limit := range limits {
++		_, reply := guardTurnLimit(t, s, conv, `[]`, limit)
++		conv += "," + rmsg("assistant", reply) + "," + rmsg("user", "next")
++	}
++	starts, sent := claudeLog(t, log)
++	if len(starts) != 3 {
++		t.Fatalf("started %d runs, want three: reuse lower caps, restart to raise or remove startup cap", len(starts))
++	}
++	if len(sent) != len(limits) {
++		t.Fatalf("%d requests, want %d", len(sent), len(limits))
++	}
++	for i, line := range sent {
++		var got struct{ MaxTokens int }
++		if json.Unmarshal([]byte(line), &got) != nil || got.MaxTokens != limits[i] {
++			t.Fatalf("turn %d cap: %s, want %d", i, line, limits[i])
++		}
++	}
++	b, _ := os.ReadFile(log)
++	for _, want := range []string{"output 32000\n", "output 64000\n", "output \n"} {
++		if !strings.Contains(string(b), want) {
++			t.Fatalf("startup did not carry %q", want)
++		}
++	}
++}
++
++func TestClaudeOutputLimitRaisedAtToolResultPreservesSession(t *testing.T) {
++	log := guardClaude(t)
++	s := guardServer(t)
++	conv := rmsg("user", "CALL3 read three files")
++	id, _ := guardTurnLimit(t, s, conv, `[]`, 32000)
++	s.subscription.mu.Lock()
++	run := s.subscription.calls[id]
++	s.subscription.mu.Unlock()
++	if run == nil {
++		t.Fatal("no run waiting for its tool result")
++	}
++	run.mu.Lock()
++	dirs := append([]string(nil), run.sessions...)
++	run.sessionID = "output-cap-source"
++	run.lines[id] = callLine{uuid: "cap-line", seq: 1, told: run.told}
++	run.mu.Unlock()
++	if len(dirs) == 0 {
++		t.Fatal("no session directory")
++	}
++	if err := os.MkdirAll(dirs[0], 0700); err != nil {
++		t.Fatal(err)
++	}
++	transcript := `{"type":"user","uuid":"prefix","sessionId":"output-cap-source","message":{"role":"user","content":"CACHED_PREFIX_FROM_NATIVE_SESSION"}}` + "\n" +
++		`{"type":"assistant","uuid":"cap-line","sessionId":"output-cap-source","message":{"id":"cap-message","role":"assistant","content":[{"type":"tool_use","id":"` + id + `","name":"mcp__magpie__read","input":{}}]}}` + "\n"
++	if err := os.WriteFile(filepath.Join(dirs[0], "output-cap-source.jsonl"), []byte(transcript), 0600); err != nil {
++		t.Fatal(err)
++	}
++	conv += `,{"role":"assistant","content":[{"type":"tool_use","id":"` + id + `","name":"read","input":{}}]},` +
++		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + id + `","content":"file done"}]}`
++	guardTurnLimit(t, s, conv, `[]`, 64000)
++	starts, _ := claudeLog(t, log)
++	if len(starts) != 2 {
++		t.Fatalf("started %d runs, want two", len(starts))
++	}
++	_, tail, ok := strings.Cut(starts[1], "--resume ")
++	if !ok {
++		t.Fatal("raising the cap replayed the history instead of resuming its saved session")
++	}
++	sid := strings.Fields(tail)[0]
++	data, err := os.ReadFile(filepath.Join(dirs[0], sid+".jsonl"))
++	if err != nil || sid == "output-cap-source" || !strings.Contains(string(data), "CACHED_PREFIX_FROM_NATIVE_SESSION") {
++		t.Fatalf("saved prefix lost after old process ended: session=%s err=%v", sid, err)
++	}
++}
++
++func TestClaudeOutputLimitTruncationStops(t *testing.T) {
++	for _, schema := range []bool{false, true} {
++		t.Run(fmt.Sprint(schema), func(t *testing.T) {
++			input := &linesTold{}
++			run := &subscriptionRun{schema: schema, tui: true, stdin: input, answerName: "answer"}
++			seg := run.attach()
++			lines := []string{cliStart("m-cap"), cliText(0, "partial"),
++				cliEvent(`{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":32}}`),
++				cliEvent(`{"type":"message_stop"}`),
++				`{"type":"result","subtype":"success","is_error":false,"result":""}`}
++			run.readOutput(strings.NewReader(strings.Join(lines, "\n") + "\n"))
++			stop := ""
++			for e := range seg {
++				if e.Kind == KStop {
++					stop = e.Stop
++				}
++				if e.Kind == KError {
++					t.Fatalf("a capped reply became an error: %s", e.Text)
++				}
++			}
++			if stop != "length" || len(input.lines()) != 0 {
++				t.Fatalf("stop=%q, extra model requests=%d", stop, len(input.lines()))
++			}
++		})
++	}
++}
++
++func TestClaudeOutputLimitToolResults(t *testing.T) {
++	log := guardClaude(t)
++	s := guardServer(t)
++	conv := rmsg("user", "CALL3 read three files")
++	limits := []int{32000, 16000, 24000, 32000}
++	for i, limit := range limits {
++		id, _ := guardTurnLimit(t, s, conv, guardsAt(i, ""), limit)
++		if i < 3 {
++			if id == "" {
++				t.Fatal("tool call missing")
++			}
++			conv += `,{"role":"assistant","content":[{"type":"tool_use","id":"` + id + `","name":"read","input":{}}]},` +
++				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + id + `","content":"done"}]}`
++		}
++	}
++	starts, sent := claudeLog(t, log)
++	if len(starts) != 1 || len(sent) != len(limits) {
++		t.Fatalf("starts=%d requests=%d, want one run and four requests", len(starts), len(sent))
++	}
++	for i, line := range sent {
++		var got struct {
++			MaxTokens  int
++			Safeguards json.RawMessage
++		}
++		if json.Unmarshal([]byte(line), &got) != nil || got.MaxTokens != limits[i] || len(got.Safeguards) == 0 {
++			t.Fatalf("tool round %d: %s", i, line)
++		}
++	}
++}
++
++func TestClaudeOutputLimitPrintTurns(t *testing.T) {
++	log := guardClaude(t)
++	claudeTUIRuns = false
++	t.Setenv(claudeOutputEnv, "24000")
++	s := guardServer(t)
++	conv := rmsg("user", "hi")
++	for _, limit := range []int{32000, 16000, 0} {
++		_, reply := guardTurnLimit(t, s, conv, `[]`, limit)
++		conv += "," + rmsg("assistant", reply) + "," + rmsg("user", "next")
++	}
++	starts, _ := claudeLog(t, log)
++	if len(starts) != 1 {
++		t.Fatalf("print started %d runs, want one", len(starts))
++	}
++	b, _ := os.ReadFile(log)
++	if !strings.Contains(string(b), "output 24000\n") {
++		t.Fatal("operator's lower startup limit was lost")
++	}
++	for _, n := range []int{16000, 24000} {
++		if !strings.Contains(string(b), fmt.Sprintf(`"%s":"%d"`, claudeOutputEnv, n)) {
++			t.Fatalf("print never received cap %d", n)
++		}
++	}
++}
++
++func TestClaudeOutputLimitWithoutTapRestarts(t *testing.T) {
++	log := guardClaude(t)
++	t.Setenv("FAKE_NO_TAP", "1")
++	s := guardServer(t)
++	conv := rmsg("user", "hi")
++	_, reply := guardTurnLimit(t, s, conv, `[]`, 32000)
++	conv += "," + rmsg("assistant", reply) + "," + rmsg("user", "next")
++	guardTurnLimit(t, s, conv, `[]`, 16000)
++	starts, _ := claudeLog(t, log)
++	if len(starts) != 2 {
++		t.Fatalf("without tap started %d runs, want two", len(starts))
++	}
++}
+diff --git a/internal/gateway/claude_persist.go b/internal/gateway/claude_persist.go
+index 586365adaee05d9a7f33293476fa6b37122e4892..58e1fe3a85794cb622066ebac0c5bfad8f1ffb4f 100644
+--- a/internal/gateway/claude_persist.go
++++ b/internal/gateway/claude_persist.go
+@@ -63,6 +63,8 @@ type shelfEntry struct {
+ 	BackMsg    string          `json:"backMsg,omitempty"`
+ 	Told       string          `json:"told,omitempty"`
+ 	Started    time.Time       `json:"started,omitzero"`
++	OriginLine string          `json:"originLine,omitempty"`
++	OriginMsg  string          `json:"originMsg,omitempty"`
+ 	Tools      []string        `json:"tools,omitempty"`
+ 	At         time.Time       `json:"at"`
+ 	Until      time.Time       `json:"until,omitzero"` // set for a session kept till a limit resets (keepForReset)
+@@ -129,7 +131,7 @@ func (b *subscriptionBridge) keepShelf() {
+ 		e := shelfEntry{Session: s.session, Sessions: s.sessions, Owner: s.owner, Conv: s.conv, Key: s.key,
+ 			Behind: s.behind, BehindTurn: s.behindTurn, BehindLine: s.behindLine, BehindMsg: s.behindMsg,
+ 			BackKey: s.backKey, BackLine: s.backLine, BackMsg: s.backMsg, Told: s.told, Started: s.started,
+-			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean,
++			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean, OriginLine: s.originLine, OriginMsg: s.originMsg,
+ 			Cache: shelfEntryCache{s.cachePrefix.count, s.cachePrefix.floor, s.cachePrefix.ttl}}
+ 		lines, seq := s.savedLines()
+ 		for id, l := range newestLines(lines, linesMost) {
+@@ -235,7 +237,7 @@ func (e shelfEntry) saved() *savedSession {
+ 	s := &savedSession{session: e.Session, sessions: e.Sessions, owner: e.Owner, conv: e.Conv, key: e.Key,
+ 		behind: e.Behind, behindTurn: e.BehindTurn, behindLine: e.BehindLine, behindMsg: e.BehindMsg,
+ 		backKey: e.BackKey, backLine: e.BackLine, backMsg: e.BackMsg, told: e.Told, started: e.Started,
+-		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
++		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, originLine: e.OriginLine, originMsg: e.OriginMsg, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
+ 	// a line with no uuid has no place to cut at, and a count below its
+ 	// lines' is a misreading: neither is taken
+ 	for _, l := range e.Lines {
+diff --git a/internal/gateway/claude_resume_test.go b/internal/gateway/claude_resume_test.go
+index 1231a6644441d6c9c4c0afc781fa95fe02351359..23a6e087a5278d4922579b10696551870d83bb2c 100644
+--- a/internal/gateway/claude_resume_test.go
++++ b/internal/gateway/claude_resume_test.go
+@@ -61,6 +61,7 @@ func newScriptHarness(t *testing.T, reply, start string) *resumeHarness {
+ 	t.Setenv("CLAUDE_CONFIG_DIR", config)
+ 	dir, logs := t.TempDir(), t.TempDir()
+ 	script := `#!/bin/sh
++[ "$1" != "--version" ] || { echo "2.1.326 (Claude Code)"; exit 0; }
+ log=` + logs + `/$$
+ echo "args $*" > $log
+ sid=s$$
+diff --git a/internal/gateway/claude_subscription.go b/internal/gateway/claude_subscription.go
+index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb37453498e499 100644
+--- a/internal/gateway/claude_subscription.go
++++ b/internal/gateway/claude_subscription.go
+@@ -342,8 +342,11 @@ type subscriptionRun struct {
+ 	// --effort) or was told since (setEffort, setTUIEffort); "" is Claude
+ 	// Code's own. ownEffort is the one it started at, which an
+ 	// interactive run asks at by itself.
+-	effort    string
+-	ownEffort string
++	effort        string
++	ownEffort     string
++	outputLimit   int
++	outputStart   int
++	outputDefault string
+ 
+ 	// loginVersion is the credential the run's account had when it
+ 	// started (provider.ClaudeLoginVersion), which a refusal it reports is
+@@ -1247,25 +1250,15 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+ 		// the whole session (Claude Code 2.1.316), so the branch was -p,
+ 		// and its prompt not the one the run's interactive mode had
+ 		// cached (bbfatx on X)
+-		cutter, how := cutSession, "tool results another request answered first go on in a branch of their run's session, told from the results"
++		how := "tool results another request answered first go on in a branch of their run's session, told from the results"
+ 		if from.cutBefore {
+-			cutter, how = cutSessionBefore, "a side request that sends the conversation whole, without the calls its run still waits on, goes on in a branch of that run's session, cut before them"
++			how = "a side request that sends the conversation whole, without the calls its run still waits on, goes on in a branch of that run's session, cut before them"
+ 		}
+-		var sid string
+-		var err error
+-		if from.cut == "" {
+-			sid, err = cutSessionBeforeCalls(from.sessions, from.session, from.cutCalls)
+-		} else {
+-			sid, err = cutter(from.sessions, from.session, from.cut)
+-		}
+-		if err != nil {
++		if err := from.copyBranch(); err != nil {
+ 			log.Printf("claude: a branch of a run's session couldn't be cut (%v); a new Claude Code is told the whole conversation", err)
+ 			from, req.branch = nil, nil
+ 		} else {
+ 			log.Printf("claude: %s (%d messages)", how, len(from.since))
+-			from.mu.Lock()
+-			from.session, from.cut, from.cutCalls, from.cutBefore, from.gone = sid, "", nil, false, false
+-			from.mu.Unlock()
+ 		}
+ 	}
+ 	// The interactive mode's caller instructions go after Claude Code's own
+@@ -1405,6 +1398,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+ 		cleanup()
+ 		return nil, nil, err
+ 	}
++	env, outputDefault, outputLimit := claudeOutputStart(env, req.MaxTokens)
+ 	if req.clientCache != nil && !tui {
+ 		// the client's marks take the place of Claude Code's own; the
+ 		// interactive mode is pasted the words without them, and keeps
+@@ -1428,7 +1422,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+ 			env = append(env, "CLAUDE_CODE_EXTRA_BODY="+claudeExtraBody(startSafeguards(req.Safeguards), ""))
+ 		}
+ 		guard = filepath.Join(tmp, "guard.json")
+-		if writeGuard(guard, guardBody(req.Safeguards, "")) == nil {
++		if writeGuard(guard, guardBody(req.Safeguards, "", outputLimit)) == nil {
+ 			env = append(env, claudetui.GuardEnv+"="+guard)
+ 		} else {
+ 			guard = ""
+@@ -1491,6 +1485,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+ 		run.guard = guard
+ 	}
+ 	run.ownEffort = req.Effort
++	run.outputDefault, run.outputLimit, run.outputStart = outputDefault, outputLimit, outputLimit
+ 	run.allowed = allowedTools(req)
+ 	if user, _ := ownerAccount(owner); user != "" {
+ 		run.loginVersion = provider.ClaudeLoginVersion(user)
+@@ -1575,6 +1570,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+ 		run.abort()
+ 		return nil, nil, err
+ 	}
++	firstTurn := ""
+ 	if from != nil {
+ 		// the session is the run's now: its file goes when the run does,
+ 		// unless the run is shelved in turn; a branch's is the copy cut
+@@ -1593,8 +1589,26 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+ 		run.fromKey = from.key
+ 		run.inherit(lines, seq)
+ 		run.mu.Unlock()
++		// A native whole-turn resume needs the same rollback boundary as resume.
++		if key != "" && (from.originLine != "" || from.originMsg != "" || !tui && from.key != "") &&
++			len(since) == len(from.since) && historyKey(since) == historyKey(from.since) {
++			firstTurn = newUUID()
++			run.mu.Lock()
++			run.turnUUID, run.backKey, run.backLine, run.backMsg = firstTurn, key, from.originLine, from.originMsg
++			run.mu.Unlock()
++			keys := conversationKeys(owner, req.Messages[:len(req.Messages)-len(since)])
++			if len(keys) > 0 {
++				b.mu.Lock()
++				run.convKey = keys[len(keys)-1]
++				b.mu.Unlock()
++			}
++		}
++	}
++	input := map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": prompt}}
++	if firstTurn != "" {
++		input["uuid"] = firstTurn
+ 	}
+-	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": prompt}})
++	line, _ := json.Marshal(input)
+ 	if err := run.tell(line); err != nil {
+ 		run.abort()
+ 		return nil, nil, err
+@@ -1879,7 +1893,7 @@ func safeguardsKept(raw json.RawMessage) []byte {
+ 	return b
+ }
+ 
+-// setSafeguards updates the caller's safety context and opted-in cache tail.
++// setSafeguards updates the caller's output limit, safety context and cache tail.
+ // It does not change the VPS's permission state.
+ // A CLI unable to acknowledge the update is discarded by the caller; its old
+ // context must never be used for another turn. The client's approval still
+@@ -1887,6 +1901,9 @@ func safeguardsKept(raw json.RawMessage) []byte {
+ func (r *subscriptionRun) setSafeguards(req *Request) error {
+ 	r.settingsMu.Lock()
+ 	defer r.settingsMu.Unlock()
++	if err := r.setOutputLimit(req.MaxTokens); err != nil {
++		return err
++	}
+ 	tail := req.cacheTail()
+ 	if r.tui {
+ 		tail = "" // its own marks, not the client's (startRun)
+@@ -1947,10 +1964,10 @@ func (r *subscriptionRun) guardLive() bool {
+ }
+ 
+ // guardBody is a guard file: the extra body the run's Claude Code is to
+-// send (claudeExtraBody: its safeguards), and effort beside it, the level
++// send (claudeExtraBody: its safeguards), with an output cap and effort, the level
+ // the tap asks each main request at in Claude Code's place, "" for the
+ // one Claude Code started at.
+-func guardBody(safeguards json.RawMessage, effort string) string {
++func guardBody(safeguards json.RawMessage, effort string, maxTokens int) string {
+ 	body := map[string]any{}
+ 	if len(safeguards) > 0 {
+ 		body["safeguards"] = safeguards
+@@ -1958,6 +1975,9 @@ func guardBody(safeguards json.RawMessage, effort string) string {
+ 	if effort != "" {
+ 		body["effort"] = effort
+ 	}
++	if maxTokens > 0 {
++		body["maxTokens"] = maxTokens
++	}
+ 	b, _ := json.Marshal(body)
+ 	return string(b)
+ }
+@@ -1968,7 +1988,7 @@ func (r *subscriptionRun) tellGuard(safeguards json.RawMessage, effort string) e
+ 	if effort == r.ownEffort {
+ 		effort = ""
+ 	}
+-	return writeGuard(r.guard, guardBody(safeguards, effort))
++	return writeGuard(r.guard, guardBody(safeguards, effort, r.outputLimit))
+ }
+ 
+ // writeGuard replaces the guard file with body whole: the tap reads it as
+@@ -2270,6 +2290,12 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
+ 		<-rewinding
+ 	}
+ 	if err := run.setSafeguards(req); err != nil {
++		if errors.Is(err, errClaudeOutputRestart) && req.branch == nil {
++			run.mu.Lock()
++			lastLine, lastMsg := run.lastLine, run.lastMsg
++			run.mu.Unlock()
++			req.branch = run.branchAt(lastLine, lastMsg, owner, since)
++		}
+ 		run.abortFor("its safeguards could not be set for the next turn: " + err.Error())
+ 		return nil, nil
+ 	}
+@@ -2638,6 +2664,13 @@ func (r *subscriptionRun) setTUIEffort(effort string) error {
+ // of its runs (aside).
+ func (b *subscriptionBridge) retire(owner string, req *Request) {
+ 	keys := conversationKeys(owner, req.Messages)
++	// Keep the latest reply for siblings using another model; only older replies retire.
++	if len(keys) > 0 {
++		latest := keys[len(keys)-1]
++		for len(keys) > 0 && keys[len(keys)-1] == latest {
++			keys = keys[:len(keys)-1]
++		}
++	}
+ 	var drop []*subscriptionRun
+ 	b.mu.Lock()
+ 	for key, run := range b.idle {
+@@ -2941,9 +2974,12 @@ type savedSession struct {
+ 	// retryBranch uses them to choose the latest matching saved turn
+ 	told    string
+ 	started time.Time
+-	loose   *looseTurn
+-	tools   map[string]bool // the tools its agent was told of
+-	at      time.Time       // since when it waits
++	// The native reply the saved session ends at, before its next turn.
++	originLine string
++	originMsg  string
++	loose      *looseTurn
++	tools      map[string]bool // the tools its agent was told of
++	at         time.Time       // since when it waits
+ 	// until, when set, is when it is let go, in place of idleLongest
+ 	// after at: a session kept past a turn refused for the account's
+ 	// limit waits for the limit to reset (keepForReset, #6292)
+@@ -3086,16 +3122,16 @@ func (s *savedSession) savedLines() (map[string]callLine, int) {
+ func (b *subscriptionBridge) shelve(run *subscriptionRun) {
+ 	run.mu.Lock()
+ 	sid, sessions, rewound, replied, tools := run.sessionID, run.sessions, run.rewound, run.replied, maps.Clone(run.tools)
++	lastLine, lastMsg := run.lastLine, run.lastMsg
+ 	run.mu.Unlock()
+ 	if sid == "" || len(sessions) == 0 || rewound && !replied || run.idleKey == "" {
+ 		return
+ 	}
+ 	key := run.idleKey
+-	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: run.convKey, key: key, behind: run.behindKey, loose: run.loose, tools: tools, at: run.idleAt, cachePrefix: run.cachePrefix, appended: run.appended, lean: run.lean}
++	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: run.convKey, key: key, behind: run.behindKey, loose: run.loose, tools: tools, at: run.idleAt, cachePrefix: run.cachePrefix, appended: run.appended, lean: run.lean, tui: run.tui, originLine: lastLine, originMsg: lastMsg}
+ 	s.lines, s.lineSeq = run.keptLines()
+-	if run.tui {
+-		s.behindLine, s.behindMsg = run.behindLine, run.behindMsg
+-	} else {
++	s.behindLine, s.behindMsg = run.behindLine, run.behindMsg
++	if !run.tui {
+ 		s.behindTurn = run.behindTurn
+ 	}
+ 	if old := b.shelf[key]; old != nil {
+@@ -3264,10 +3300,10 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession
+ func (s *savedSession) cutBehind() bool {
+ 	var cut string
+ 	var err error
+-	if s.behindLine != "" || s.behindMsg != "" {
+-		cut, err = cutReply(s.sessions, s.session, s.behindLine, s.behindMsg)
+-	} else {
++	if s.behindTurn != "" {
+ 		cut, err = cutSessionBefore(s.sessions, s.session, s.behindTurn)
++	} else {
++		cut, err = cutReply(s.sessions, s.session, s.behindLine, s.behindMsg)
+ 	}
+ 	if err != nil {
+ 		log.Printf("claude: a saved session couldn't be cut before the side question its run answered (%v); a new Claude Code is told the whole conversation", err)
+@@ -3278,6 +3314,7 @@ func (s *savedSession) cutBehind() bool {
+ 	lines = linesIn(lines, s.sessions, cut) // the side question's own were cut off
+ 	s.mu.Lock()
+ 	s.session, s.lines = cut, lines
++	s.originLine, s.originMsg = s.behindLine, s.behindMsg
+ 	s.mu.Unlock()
+ 	return true
+ }
+@@ -3598,7 +3635,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
+ 		// the turn as the run took it: past Claude Code's local reply,
+ 		// a cancelled user message is in it (#3808)
+ 		key, since := turnFrom(req, owner, backKey)
+-		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, key: key, at: time.Now(), since: since, tui: tui, appended: appended, cachePrefix: prefix, unpasted: unpasted}, started
++		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, key: key, at: time.Now(), since: since, tui: tui, appended: appended, cachePrefix: prefix, unpasted: unpasted, originLine: backLine, originMsg: backMsg}, started
+ 		foundEnded = nil
+ 		foundShelved = nil
+ 		if gone {
+@@ -3660,6 +3697,30 @@ func (r *subscriptionRun) replyBegun(msg string) {
+ 	r.mu.Unlock()
+ }
+ 
++// copyBranch makes the saved branch independent before its source run can end.
++func (s *savedSession) copyBranch() error {
++	if s.cut == "" && len(s.cutCalls) == 0 {
++		return nil
++	}
++	var id string
++	var err error
++	switch {
++	case s.cut == "":
++		id, err = cutSessionBeforeCalls(s.sessions, s.session, s.cutCalls)
++	case s.cutBefore:
++		id, err = cutSessionBefore(s.sessions, s.session, s.cut)
++	default:
++		id, err = cutSession(s.sessions, s.session, s.cut)
++	}
++	if err != nil {
++		return err
++	}
++	s.mu.Lock()
++	s.session, s.cut, s.cutCalls, s.cutBefore, s.gone = id, "", nil, false, false
++	s.mu.Unlock()
++	return nil
++}
++
+ // branchAt is a branch of the run's session cut after its line at, as far
+ // as the last line of its reply msg (cutReply), for a turn of its
+ // conversation told since: the copy is made now, before the run is let go
+@@ -3680,7 +3741,7 @@ func (r *subscriptionRun) branchAt(at, msg, owner string, since []Message) *save
+ 		return nil
+ 	}
+ 	log.Printf("claude: the conversation's next turn goes on in a branch of its interactive run's session, cut before the side question it answered since")
+-	return &savedSession{session: cut, sessions: sessions, owner: owner, at: time.Now(), since: since, tui: true, appended: r.appended, cachePrefix: r.cachePrefix}
++	return &savedSession{session: cut, sessions: sessions, owner: owner, at: time.Now(), since: since, tui: true, appended: r.appended, cachePrefix: r.cachePrefix, originLine: at, originMsg: msg}
+ }
+ 
+ // cutWait is how long cutSession waits for the line it cuts after to be
+@@ -4679,6 +4740,7 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
+ 		"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SSE_PORT": true,
+ 		"CLAUDE_CODE_OAUTH_TOKEN": true, "CLAUDE_CODE_PROMPT_CACHE_TTL": true, "FORCE_PROMPT_CACHING_5M": true,
+ 		"CLAUDE_CODE_EXTRA_BODY": true, "ANTHROPIC_BETAS": true, "CLAUDE_CODE_DISABLE_ARTIFACT": true,
++		"CLAUDE_CODE_TOTAL_TOKENS_REMINDER": true,
+ 		// a bridge run talks only to magpie's own --strict-mcp-config helper
+ 		// (client tools, advisor, web_search, web_fetch); a shell-level
+ 		// MCP_TOOL_TIMEOUT set for the user's own MCP servers would cut off
+@@ -4716,7 +4778,9 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
+ 		// the marks magpie puts in the first message (renderClaudePrompt,
+ 		// Request.cacheTTL) are the same: Anthropic refuses a 1h mark after
+ 		// a 5m one
+-		"CLAUDE_CODE_PROMPT_CACHE_TTL="+ttl)
++		"CLAUDE_CODE_PROMPT_CACHE_TTL="+ttl,
++		// A changing token countdown is not part of the conversation.
++		"CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off")
+ }
+ 
+ // claudeQuietVars are the variables that keep Claude Code from fetching
+@@ -5072,7 +5136,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
+ 		// writing every message after its calls are answered). Claude Code
+ 		// goes on once its calls' results are in, so the next message, or
+ 		// the turn's result, ends the reply.
+-		if goesOn := why != "" && r.schema && !theirs || why == "tool_use" && !theirs; goesOn {
++		if !theirs && (why == "tool_use" || r.schema && why == "end_turn") {
+ 			inside = true // the answer is the next message's, or the result's
+ 		} else if why == "refusal" && !theirs {
+ 			// the attempt Claude Code retracts: its held words go with it
+@@ -8893,6 +8957,15 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
+ 			// it ended while it waited, or can't take the results: a new
+ 			// one is told the whole conversation, and the log, and what a
+ 			// later request is told of it (whyLost), say why
++			if errors.Is(err, errClaudeOutputRestart) {
++				req.branch, _ = s.subscription.branch(req, owner)
++				if req.branch != nil {
++					if copyErr := req.branch.copyBranch(); copyErr != nil {
++						log.Printf("claude: output-limit restart could not preserve its session: %v", copyErr)
++						req.branch = nil
++					}
++				}
++			}
+ 			run.abortFor(err.Error())
+ 			run, how = nil, runExpired+": "+err.Error()
+ 		}
+@@ -8905,7 +8978,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
+ 		}
+ 		log.Printf("%s on %s: tool results %s", name, model, how)
+ 	}
+-	if run == nil && name == "Claude Code" {
++	if run == nil && name == "Claude Code" && req.branch == nil {
+ 		var why string
+ 		if req.branch, why = s.subscription.branch(req, owner); req.branch == nil && why != "" {
+ 			// what the match was, never what was said
+diff --git a/internal/gateway/claude_subscription_remap_test.go b/internal/gateway/claude_subscription_remap_test.go
+index 253c71b9101395a03695270921c4200236ec872c..b63487cc5b620ab917c2a96cbf91eff6f133f1a6 100644
+--- a/internal/gateway/claude_subscription_remap_test.go
++++ b/internal/gateway/claude_subscription_remap_test.go
+@@ -70,6 +70,7 @@ func (h *remapHarness) says(run *subscriptionRun, text string) {
+ func (h *remapHarness) start(_ context.Context, req *Request) (*subscriptionRun, <-chan Event, error) {
+ 	h.mu.Lock()
+ 	run := &subscriptionRun{bridge: h.b, token: "run" + strconv.Itoa(len(h.started)), model: "claude-sonnet-5", pending: map[string]chan mcpToolResult{}}
++	run.outputLimit, run.outputStart = req.MaxTokens, req.MaxTokens
+ 	h.started = append(h.started, run)
+ 	h.mu.Unlock()
+ 	h.b.mu.Lock()
+diff --git a/internal/gateway/claude_subscription_rewind_test.go b/internal/gateway/claude_subscription_rewind_test.go
+index 1170bb5f0dfdcd8441e07849dff2a9460f47aca6..8a3ea0368210e8d34fecb772d9329d85ae126964 100644
+--- a/internal/gateway/claude_subscription_rewind_test.go
++++ b/internal/gateway/claude_subscription_rewind_test.go
+@@ -42,7 +42,11 @@ while read -r line; do
+     esac
+     continue;;
+   esac
+-  case "$line" in *control_request*) continue;; esac
++  case "$line" in *control_request*)
++    id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
++    echo '{"type":"control_response","response":{"subtype":"success","request_id":"'$id'"}}'
++    continue;;
++  esac
+   n=$((n+1))
+   echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m'$n'","model":"claude-sonnet-5","usage":{"input_tokens":1}}}}'
+   echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pid '$$' turn '$n'"}}}'
+@@ -220,6 +224,57 @@ func TestClaudeTurnGivenUpOnIsRewound(t *testing.T) {
+ 	}
+ }
+ 
++func TestClaudeFirstRestoredTurnGivenUpOnIsRewound(t *testing.T) {
++	h := newRewindHarness(t, "ok")
++	first := h.ask(`[` + rmsg("user", "hi") + `]`)
++	b := h.s.subscription
++	b.mu.Lock()
++	var run *subscriptionRun
++	for _, r := range b.idle {
++		run = r
++	}
++	b.mu.Unlock()
++	if run == nil || len(run.sessions) == 0 {
++		t.Fatal("no idle run with native session folders")
++	}
++	dir := run.sessions[0]
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "restored.jsonl"), []byte(`{"type":"assistant","uuid":"a1","sessionId":"restored","message":{"id":"m1","role":"assistant","content":"ok"}}`+"\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	run.mu.Lock()
++	run.sessionID = "restored"
++	run.mu.Unlock()
++	b.mu.Lock()
++	b.shelve(run)
++	// Old shelf records have no origin metadata; print still has a real input UUID.
++	b.shelf[run.idleKey].originLine, b.shelf[run.idleKey].originMsg = "", ""
++	delete(b.idle, run.idleKey)
++	run.idleKey = ""
++	b.mu.Unlock()
++	run.abort()
++	conv := rmsg("user", "hi") + `,` + rmsg("assistant", first)
++	h.giveUp(`[` + conv + `,` + rmsg("user", "SLOW go on") + `]`)
++	h.rewindAsked()
++	var inputUUID, target string
++	for _, m := range h.lines() {
++		if m["type"] == "user" {
++			inputUUID, _ = m["uuid"].(string)
++		}
++		if req, ok := m["request"].(map[string]any); ok && req["subtype"] == "rewind_conversation" {
++			target, _ = req["target_message_uuid"].(string)
++		}
++	}
++	if inputUUID == "" || target != inputUUID {
++		t.Fatalf("the first restored input UUID %q was not the rewind target %q", inputUUID, target)
++	}
++	if got := h.ask(`[` + conv + `,` + rmsg("user", "go on instead") + `]`); !strings.HasSuffix(got, " turn 2") {
++		t.Fatalf("the restored run wasn't reused after cancellation: %q", got)
++	}
++}
++
+ // A run whose Claude Code refuses the rewind, or doesn't answer it, is let
+ // go, as every run given up on was: the resend is told the conversation in
+ // a new one.
+diff --git a/internal/gateway/claude_subscription_test.go b/internal/gateway/claude_subscription_test.go
+index 7c460908279b1ac38ba2c8fcafbb05a57db585b9..7cbc604dce49cbac3608a8dc5e6f24ab7d2f94c8 100644
+--- a/internal/gateway/claude_subscription_test.go
++++ b/internal/gateway/claude_subscription_test.go
+@@ -542,12 +542,17 @@ func TestClaudeRunLetGoWhenTheConversationMovedOn(t *testing.T) {
+ 	// and another Claude model of the same account, for the next turn
+ 	conv += `,` + msg("assistant", back) + `,` + msg("user", "four")
+ 	other := ask("claude-opus-5-5", `[`+conv+`]`)
+-	if w := waiting(); len(w) != 1 || w[0] != pidOf(other) {
+-		t.Fatalf("after another Claude model: %v waiting, want only %s", w, pidOf(other))
++	if w := waiting(); len(w) != 2 || !slices.Contains(w, pidOf(back)) || !slices.Contains(w, pidOf(other)) {
++		t.Fatalf("after another Claude model: %v waiting, want %s and %s", w, pidOf(back), pidOf(other))
++	}
++	conv += `,` + msg("assistant", other) + `,` + msg("user", "five")
++	next := ask("claude-sonnet-5", `[`+conv+`]`)
++	if w := waiting(); len(w) != 2 || slices.Contains(w, pidOf(back)) || !slices.Contains(w, pidOf(other)) || !slices.Contains(w, pidOf(next)) {
++		t.Fatalf("after the conversation moved on: %v waiting, want %s and %s", w, pidOf(other), pidOf(next))
+ 	}
+ 	// a conversation of its own keeps its run beside it
+ 	ask("claude-sonnet-5", `[`+msg("user", "elsewhere")+`,`+msg("assistant", "x")+`,`+msg("user", "y")+`]`)
+-	if w := waiting(); len(w) != 2 {
++	if w := waiting(); len(w) != 3 {
+ 		t.Fatalf("two conversations: %v waiting", w)
+ 	}
+ }
+diff --git a/internal/gateway/claude_tool_result_text_test.go b/internal/gateway/claude_tool_result_text_test.go
+index f02303a3f652dea46d6f34ab9b1bc4d7353c08fa..0af37c78943a99dd5a553cdb864f43276c7ada82 100644
+--- a/internal/gateway/claude_tool_result_text_test.go
++++ b/internal/gateway/claude_tool_result_text_test.go
+@@ -112,8 +112,11 @@ func continuingIn(t *testing.T, proto provider.Protocol, body string) (mcpToolRe
+ 	input, stdin := io.Pipe()
+ 	stdout, output := io.Pipe()
+ 	waiter := make(chan mcpToolResult, 1)
++	// startRun sets the run's output limit from the request; the stand-in
++	// answers no control request to change it
++	limit := parsed(t, body).MaxTokens
+ 	run := &subscriptionRun{bridge: b, token: "tok", stdin: stdin, pending: map[string]chan mcpToolResult{"call-1": waiter},
+-		timer: time.AfterFunc(time.Hour, func() {})}
++		timer: time.AfterFunc(time.Hour, func() {}), outputLimit: limit, outputStart: limit}
+ 	b.runs[run.token], b.calls["call-1"] = run, run
+ 	t.Cleanup(func() { b.abortAll(); stdin.Close(); input.Close(); output.Close(); stdout.Close() })
+ 	go run.readOutput(stdout)
+diff --git a/internal/gateway/claude_tui_effort_test.go b/internal/gateway/claude_tui_effort_test.go
+index 76e9b186eb473678d03bde54a30727d13b09b083..6289613ae2eee2f5dde89bf84b1c34925ac6f0c6 100644
+--- a/internal/gateway/claude_tui_effort_test.go
++++ b/internal/gateway/claude_tui_effort_test.go
+@@ -82,7 +82,7 @@ func TestClaudeTUIEffortChangeGoesOnInItsRun(t *testing.T) {
+ 	if len(starts) != 1 || !strings.Contains(starts[0], "--effort medium") {
+ 		t.Fatalf("started %d runs, want one at medium:\n%s", len(starts), strings.Join(starts, "\n"))
+ 	}
+-	if len(sent) != 2 || sent[0] != `{}` || sent[1] != `{"effort":"high"}` {
++	if len(sent) != 2 || sent[0] != `{"maxTokens":100}` || sent[1] != `{"effort":"high","maxTokens":100}` {
+ 		t.Fatalf("the turns' requests were asked at %q, want Claude Code's own then high", sent)
+ 	}
+ }
+diff --git a/internal/gateway/claude_tui_guard_test.go b/internal/gateway/claude_tui_guard_test.go
+index cd15e15f5a8c49ca3e6a09628b23b8162e6565ac..73365d7f2495e6b9b911e204f0797747401aa9aa 100644
+--- a/internal/gateway/claude_tui_guard_test.go
++++ b/internal/gateway/claude_tui_guard_test.go
+@@ -42,7 +42,9 @@ func guardClaude(t *testing.T) string {
+ 	dir := t.TempDir()
+ 	log := filepath.Join(dir, "claude.log")
+ 	script := `#!/bin/sh
++[ "$1" != "--version" ] || { echo "2.1.326 (Claude Code)"; exit 0; }
+ echo "args $*" >> ` + log + `
++echo "output $CLAUDE_CODE_MAX_OUTPUT_TOKENS" >> ` + log + `
+ cb=$(cat "$(printf '%s\n' "$@" | grep -o '"claude-mcp-helper","[^"]*"' | head -1 | sed 's/.*","//; s/"$//')")
+ me=$$
+ sent() { echo "sent $(cat "$MAGPIE_CLAUDE_GUARD" 2>/dev/null)" >> ` + log + `; }
+@@ -53,6 +55,7 @@ stop() {
+ }
+ while read -r line; do
+   case "$line" in *control_request*)
++    printf 'control %s\n' "$line" >> ` + log + `
+     id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+     echo '{"type":"control_response","response":{"subtype":"success","request_id":"'$id'"}}'
+     continue;;
+@@ -117,7 +120,12 @@ func guardsAt(n int, deny string) string {
+ // returns the reply's tool call's id, "" for a reply in words (text).
+ func guardTurn(t *testing.T, s *Server, conv, guards string) (id, text string) {
+ 	t.Helper()
+-	body := `{"model":"claude-sonnet-5","max_tokens":100,"safeguards":` + guards + `,"system":"be brief","tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[` + conv + `]}`
++	return guardTurnLimit(t, s, conv, guards, 100)
++}
++
++func guardTurnLimit(t *testing.T, s *Server, conv, guards string, limit int) (id, text string) {
++	t.Helper()
++	body := `{"model":"claude-sonnet-5","max_tokens":` + fmt.Sprint(limit) + `,"safeguards":` + guards + `,"system":"be brief","tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[` + conv + `]}`
+ 	rec := httptest.NewRecorder()
+ 	var u Usage
+ 	p := provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "u"}}
+@@ -169,7 +177,7 @@ func TestClaudeTUIToolLoopCarriesEachBatchsSafeguards(t *testing.T) {
+ 	text := ""
+ 	for n := 0; n <= 3; n++ {
+ 		g := guardsAt(n, "")
+-		sent = append(sent, claudeExtraBody(json.RawMessage(g), ""))
++		sent = append(sent, guardBody(json.RawMessage(g), "", 100))
+ 		var id string
+ 		id, text = guardTurn(t, s, conv, g)
+ 		if n == 3 {
+-- 
+2.56.0
+
