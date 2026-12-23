@@ -1,4 +1,4 @@
-From a0c82cec8d41671d2ebe4f4baaefb45460f845b7 Mon Sep 17 00:00:00 2001
+From 353fc4ece919d6c9cfb63a749d0a09ad33c3ffa5 Mon Sep 17 00:00:00 2001
 From: yizhuolin <yizhuolin@i-calorie.com>
 Date: Thu, 17 Dec 2026 21:32:32 +0800
 Subject: [PATCH] feat: forward GPT Image 2.6 GIF params in gateway and image
@@ -14,10 +14,10 @@ Subject: [PATCH] feat: forward GPT Image 2.6 GIF params in gateway and image
  6 files changed, 106 insertions(+), 56 deletions(-)
 
 diff --git a/internal/gateway/draw.go b/internal/gateway/draw.go
-index be050a6..da12e2a 100644
+index a9e2f7056..fadafb411 100644
 --- a/internal/gateway/draw.go
 +++ b/internal/gateway/draw.go
-@@ -666,6 +666,10 @@ type drawing struct {
+@@ -707,6 +707,10 @@ type drawing struct {
  	// as given to an images API that takes OpenAI's fields, never to a
  	// ChatGPT account's, whose backend ignores it
  	Complexity string
@@ -28,7 +28,7 @@ index be050a6..da12e2a 100644
  	// Want is the response_format the caller asked for: with "b64_json"
  	// an image a vendor gave only a URL for is fetched (inline)
  	Want   string
-@@ -698,7 +702,7 @@ func (d drawing) shape() string {
+@@ -739,7 +743,7 @@ func (d drawing) shape() string {
  }
  
  // drawingRead are the fields of an images request magpie reads itself.
@@ -37,7 +37,7 @@ index be050a6..da12e2a 100644
  
  // extraOf keeps v as one of d's Extra under k, unless magpie reads k.
  func (d *drawing) extraOf(k string, v any) {
-@@ -1039,6 +1043,8 @@ func readDrawing(r *http.Request) (drawing, error) {
+@@ -1127,6 +1131,8 @@ func readDrawing(r *http.Request) (drawing, error) {
  		d.Model, d.Prompt, d.Size, d.Quality, d.Background, d.Format, d.Want = get("model"), get("prompt"), get("size"), get("quality"), get("background"), get("output_format"), get("response_format")
  		d.N, _ = strconv.Atoi(get("n"))
  		d.Complexity = get("complexity")
@@ -46,9 +46,9 @@ index be050a6..da12e2a 100644
  		d.Form = true
  		resolution = get("resolution")
  		for k := range f.Value {
-@@ -1073,25 +1079,27 @@ func readDrawing(r *http.Request) (drawing, error) {
- 			return d, err
+@@ -1162,25 +1168,27 @@ func readDrawing(r *http.Request) (drawing, error) {
  		}
+ 		body = onceNamed(body)
  		var in struct {
 -			Model          string          `json:"model"`
 -			Prompt         string          `json:"prompt"`
@@ -89,7 +89,7 @@ index be050a6..da12e2a 100644
  		if in.Resolution != nil {
  			resolution = fmt.Sprint(in.Resolution)
  		}
-@@ -1830,6 +1838,12 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
+@@ -1958,6 +1966,12 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
  			fields = map[string]string{"size": size, "quality": d.Quality}
  		} else if !drawsCodex(p) {
  			fields["complexity"] = d.Complexity
@@ -102,7 +102,7 @@ index be050a6..da12e2a 100644
  		}
  		if p.IsRemoteMagpie() {
  			// the other magpie sends it on in its vendor's own field
-@@ -1884,6 +1898,12 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
+@@ -2012,6 +2026,12 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
  				mw.WriteField(k, v)
  			}
  		}
@@ -116,7 +116,7 @@ index be050a6..da12e2a 100644
  			mw.WriteField("response_format", imagesFormat(d.Want))
  		}
 diff --git a/internal/gateway/draw_complexity_test.go b/internal/gateway/draw_complexity_test.go
-index b1b3cf7..f743761 100644
+index b1b3cf7bc..f74376134 100644
 --- a/internal/gateway/draw_complexity_test.go
 +++ b/internal/gateway/draw_complexity_test.go
 @@ -19,12 +19,12 @@ import (
@@ -192,7 +192,7 @@ index b1b3cf7..f743761 100644
  	}
  }
 diff --git a/internal/gateway/image_mcp.go b/internal/gateway/image_mcp.go
-index 3566e45..1606251 100644
+index 51d785245..ca2d3a431 100644
 --- a/internal/gateway/image_mcp.go
 +++ b/internal/gateway/image_mcp.go
 @@ -81,14 +81,17 @@ const (
@@ -269,7 +269,7 @@ index 3566e45..1606251 100644
  	size := len(a.Prompt)
  	if edit {
 diff --git a/internal/gateway/image_mcp_test.go b/internal/gateway/image_mcp_test.go
-index 18dc401..47617cc 100644
+index 18dc401cf..47617cc48 100644
 --- a/internal/gateway/image_mcp_test.go
 +++ b/internal/gateway/image_mcp_test.go
 @@ -124,7 +124,7 @@ func TestImageMCPDrawsAndServesTheImage(t *testing.T) {
@@ -291,10 +291,10 @@ index 18dc401..47617cc 100644
  	}
  	urls := urlsIn(m.Result.Content[0].Text)
 diff --git a/internal/imagemcp/imagemcp.go b/internal/imagemcp/imagemcp.go
-index 33330a4..4e42aaa 100644
+index c87ae4592..26c3c611f 100644
 --- a/internal/imagemcp/imagemcp.go
 +++ b/internal/imagemcp/imagemcp.go
-@@ -475,16 +475,19 @@ func (s *server) report(c gateway.MCPCalled) {
+@@ -502,16 +502,19 @@ func (s *server) report(c gateway.MCPCalled) {
  }
  
  type args struct {
@@ -324,7 +324,7 @@ index 33330a4..4e42aaa 100644
  }
  
  // generate asks the gateway for the images and saves them; what it says is
-@@ -517,11 +520,17 @@ func (s *server) generate(raw json.RawMessage, used *string, c caller) (string,
+@@ -544,11 +547,17 @@ func (s *server) generate(raw json.RawMessage, used *string, c caller) (string,
  		}
  		req["model"] = m
  	}
@@ -344,10 +344,10 @@ index 33330a4..4e42aaa 100644
  	if len(a.References) > 0 {
  		endpoint = "/v1/images/edits"
 diff --git a/internal/imagemcp/imagemcp_test.go b/internal/imagemcp/imagemcp_test.go
-index 40ed686..1f6622a 100644
+index c8c669f99..07a1630be 100644
 --- a/internal/imagemcp/imagemcp_test.go
 +++ b/internal/imagemcp/imagemcp_test.go
-@@ -617,8 +617,8 @@ func TestGenerateTakesTheModel(t *testing.T) {
+@@ -638,8 +638,8 @@ func TestGenerateTakesTheModel(t *testing.T) {
  	project := t.TempDir()
  	c := start(t, g, project)
  	c.call("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"roots": map[string]any{}}, "clientInfo": map[string]any{"name": "claude-code", "version": "2.1.0"}})
@@ -358,6 +358,3 @@ index 40ed686..1f6622a 100644
  		t.Fatalf("%v: asked %v", r, g.body)
  	}
  	r = c.call("tools/call", map[string]any{"name": "generate_image", "arguments": map[string]any{"prompt": "a magpie", "model": "art/nope"}})
--- 
-2.53.0
-

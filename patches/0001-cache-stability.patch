@@ -1,42 +1,13 @@
-From 968804fe1b4712b2bf5506dbc1e6f0b4128b252b Mon Sep 17 00:00:00 2001
+From b7637bd377e8837739dcf376acd18db808cc6161 Mon Sep 17 00:00:00 2001
 From: yizhuolin <yizhuolin@i-calorie.com>
 Date: Thu, 3 Dec 2026 17:43:06 +0800
-Subject: [PATCH 1/3] =?UTF-8?q?fix:=20=E7=A7=BB=E6=A4=8D=E7=BC=93=E5=AD=98?=
- =?UTF-8?q?=E7=A8=B3=E5=AE=9A=E6=80=A7=E8=A1=A5=E4=B8=81=E5=88=B0=20v0.1.5?=
- =?UTF-8?q?490?=
+Subject: [PATCH] =?UTF-8?q?fix:=20=E7=A7=BB=E6=A4=8D=E7=BC=93=E5=AD=98?=
+ =?UTF-8?q?=E7=A8=B3=E5=AE=9A=E6=80=A7=E8=A1=A5=E4=B8=81=E5=88=B0=20v0.1.7?=
+ =?UTF-8?q?180?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-把 0.1.4777-cache.3 的本地补丁三方合并到 v0.1.5490（版本 0.1.5490-cache.3）。
-
-已移植：
-- 回复边界：savedSession/shelfEntry 增加 originLine/originMsg；shelve、
-  cutBehind、retryBranch、branchAt 记录边界；startRun 在后缀恰为完整
-  nextTurn 时给首条输入带 uuid 并设 backLine/backMsg；copyBranch 抽出。
-  保留上游 lean、lines/lineSeq（keptLines/linesIn/inherit）和 startRun 的
-  replayed 与后缀长度守卫。
-- messageParts 忽略单独的并行提示 system 块（claudeParallelNotice）。
-- cleanClaudeEnvTTL 设 CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off。
-- retire 保留最新会话键；readOutput 的 schema 续接只认 end_turn/tool_use。
-- 历史输出上限：claude_output_limit.go、guard maxTokens、tap.js 限制主请求。
-
-丢弃：internal/provider/group.go 的 codexOwnHidden 放行及其测试、
-gateway-routing.md 对应段落（上游仍按设计不让组含 codex-auto-review，
-审批由 codexReviewAfter 改路由；实测 0.1.5490 审批正常）。
-
-测试夹具：上游新增的 continuing（claude_tool_result_text_test.go）手工建
-run，不经 startRun，按旧补丁对其他夹具的做法，用请求的 max_tokens 设
-outputLimit/outputStart；否则 setOutputLimit 向不回控制请求的替身发
-apply_flag_settings，10 个 hook/task/tool-list 通知测试超时。
-
-已跑（Mac，隔离 HOME/PATH）：go vet 三个包通过；claudetui、provider
-整包通过；补丁带/改的 19 个 gateway 测试通过；gateway -run
-'Claude|Tap|Shelf|Shelve|Subscription' 492 过 1 败，败的
-TestClaudeCodeTemporaryAuthErrorIsAskedAgain 在未改的 v0.1.5490 同样败、
-单独跑通过。Linux amd64：go build ./...、go vet 改动包通过。
-
-Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  docs/subsystems/claude-subscription-bridge.md |  50 +++
  internal/claudetui/tap.js                     |  13 +-
@@ -48,14 +19,14 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
  internal/gateway/claude_output_limit_test.go  | 181 +++++++++++
  internal/gateway/claude_persist.go            |   6 +-
  internal/gateway/claude_resume_test.go        |   1 +
- internal/gateway/claude_subscription.go       | 145 ++++++---
+ internal/gateway/claude_subscription.go       | 143 +++++++--
  .../gateway/claude_subscription_remap_test.go |   1 +
  .../claude_subscription_rewind_test.go        |  57 +++-
  internal/gateway/claude_subscription_test.go  |  11 +-
  .../gateway/claude_tool_result_text_test.go   |   5 +-
  internal/gateway/claude_tui_effort_test.go    |   2 +-
  internal/gateway/claude_tui_guard_test.go     |  12 +-
- 17 files changed, 998 insertions(+), 48 deletions(-)
+ 17 files changed, 997 insertions(+), 47 deletions(-)
  create mode 100644 internal/claudetui/tap_output_test.go
  create mode 100644 internal/gateway/claude_branch_origin_test.go
  create mode 100644 internal/gateway/claude_local_cache_test.go
@@ -63,10 +34,10 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
  create mode 100644 internal/gateway/claude_output_limit_test.go
 
 diff --git a/docs/subsystems/claude-subscription-bridge.md b/docs/subsystems/claude-subscription-bridge.md
-index e8a5fa93f3e94f8ea2dae100b5f1d0cc093fea79..07df2d9b1bb36b375fb25f0ba1407575bb3418a5 100644
+index e37dd2eb5..ff209f83c 100644
 --- a/docs/subsystems/claude-subscription-bridge.md
 +++ b/docs/subsystems/claude-subscription-bridge.md
-@@ -3210,3 +3210,53 @@ isn't found) replays the conversation once as one message, with a cache
+@@ -3454,3 +3454,53 @@ isn't found) replays the conversation once as one message, with a cache
  miss. The remote Claude Code adds its own system prompt (about 1K tokens,
  cached) beside the caller's, which the Short Claude system prompt setting
  (`claudeLeanPrompt`) removes (Tossipe on X).
@@ -121,10 +92,10 @@ index e8a5fa93f3e94f8ea2dae100b5f1d0cc093fea79..07df2d9b1bb36b375fb25f0ba1407575
 +Tests: `TestClaudeOutputLimit*`, `TestTapCapsOnlyMainOutput`, and existing
 +effort, safeguard, saved-session and truncation regressions.
 diff --git a/internal/claudetui/tap.js b/internal/claudetui/tap.js
-index 0453ffb69cb2f40d9ea39518b4f053142ff3839a..fff00fbb9499b6c2204b0ea0880ab6d54a21ea80 100644
+index da6deb8a6..c647a1440 100644
 --- a/internal/claudetui/tap.js
 +++ b/internal/claudetui/tap.js
-@@ -81,7 +81,7 @@
+@@ -60,7 +60,7 @@
      if (!now || typeof now !== "object") return body;
      // the file is the extra body Claude Code is to send, and the effort
      // beside it, which is no field of a request
@@ -133,7 +104,7 @@ index 0453ffb69cb2f40d9ea39518b4f053142ff3839a..fff00fbb9499b6c2204b0ea0880ab6d5
      const level = main && typeof effort === "string" ? effort : "";
      const safeguards = carries && "safeguards" in extra;
      if (!safeguards && !main) return body;
-@@ -106,7 +106,7 @@
+@@ -85,7 +85,7 @@
        // it, and Linux refuses to start one with a variable over 128KiB
        // (#6848). A larger file's safeguards are put in each request
        // here, over the variable's stand-in
@@ -142,7 +113,7 @@ index 0453ffb69cb2f40d9ea39518b4f053142ff3839a..fff00fbb9499b6c2204b0ea0880ab6d5
        if (env.length <= envValueMax && process.env.CLAUDE_CODE_EXTRA_BODY !== env) process.env.CLAUDE_CODE_EXTRA_BODY = env;
        if (JSON.stringify(req.safeguards) !== JSON.stringify(extra.safeguards)) {
          req.safeguards = extra.safeguards;
-@@ -118,6 +118,15 @@
+@@ -97,6 +97,15 @@
        req.output_config = { ...(req.output_config || {}), effort: level };
        changed = true;
      }
@@ -160,7 +131,7 @@ index 0453ffb69cb2f40d9ea39518b4f053142ff3839a..fff00fbb9499b6c2204b0ea0880ab6d5
    // read tells each event of stream s, then its end: cut when it broke
 diff --git a/internal/claudetui/tap_output_test.go b/internal/claudetui/tap_output_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2cca644eb2654acba8c4ee052c82e49caaab2d32
+index 000000000..ea94bb762
 --- /dev/null
 +++ b/internal/claudetui/tap_output_test.go
 @@ -0,0 +1,74 @@
@@ -205,7 +176,7 @@ index 0000000000000000000000000000000000000000..2cca644eb2654acba8c4ee052c82e49c
 +			}
 +			guard := filepath.Join(dir, "guard.json")
 +			cmd := exec.Command(bin, pre, filepath.Join(dir, "stub.js"), pre, filepath.Join(dir, "tap.js"), filepath.Join(dir, "main.js"), guard)
-+			cmd.Env = append(os.Environ(), tapEnv+"="+filepath.Join(dir, "tap.jsonl"), GuardEnv+"="+guard)
++			cmd.Env = append(os.Environ(), tapEnv+"="+filepath.Join(dir, "tap.jsonl"), tapGuardEnv+"="+guard)
 +			out, err := cmd.CombinedOutput()
 +			if err != nil {
 +				t.Fatalf("%v: %s", err, out)
@@ -240,7 +211,7 @@ index 0000000000000000000000000000000000000000..2cca644eb2654acba8c4ee052c82e49c
 +}
 diff --git a/internal/gateway/claude_branch_origin_test.go b/internal/gateway/claude_branch_origin_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..114494540a49543a86225c4dabcccf7841739b75
+index 000000000..a73d5a5c0
 --- /dev/null
 +++ b/internal/gateway/claude_branch_origin_test.go
 @@ -0,0 +1,107 @@
@@ -338,7 +309,7 @@ index 0000000000000000000000000000000000000000..114494540a49543a86225c4dabcccf78
 +	var drop []*subscriptionRun
 +	b.mu.Lock()
 +	for key, run := range b.idle {
-+		b.shelve(run)
++		b.shelve(run, false)
 +		delete(b.idle, key)
 +		run.idleKey = ""
 +		drop = append(drop, run)
@@ -353,7 +324,7 @@ index 0000000000000000000000000000000000000000..114494540a49543a86225c4dabcccf78
 +}
 diff --git a/internal/gateway/claude_local_cache_test.go b/internal/gateway/claude_local_cache_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..71ca84493a55afb1cac8de64e560321cc7929cb4
+index 000000000..71ca84493
 --- /dev/null
 +++ b/internal/gateway/claude_local_cache_test.go
 @@ -0,0 +1,302 @@
@@ -660,7 +631,7 @@ index 0000000000000000000000000000000000000000..71ca84493a55afb1cac8de64e560321c
 +	}
 +}
 diff --git a/internal/gateway/claude_lost_media.go b/internal/gateway/claude_lost_media.go
-index 7724aef5f56c98b91adc4673ec615bbb3cdbc7fa..1d48ad3c6fb637d96922dfd20b73e1f01e029340 100644
+index 7724aef5f..1d48ad3c6 100644
 --- a/internal/gateway/claude_lost_media.go
 +++ b/internal/gateway/claude_lost_media.go
 @@ -33,6 +33,10 @@ type wordPart struct {
@@ -686,7 +657,7 @@ index 7724aef5f56c98b91adc4673ec615bbb3cdbc7fa..1d48ad3c6fb637d96922dfd20b73e1f0
  			switch p.Kind {
 diff --git a/internal/gateway/claude_output_limit.go b/internal/gateway/claude_output_limit.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5e6fd62a03977e3403b7bb717b42381ac19502b
+index 000000000..b5e6fd62a
 --- /dev/null
 +++ b/internal/gateway/claude_output_limit.go
 @@ -0,0 +1,72 @@
@@ -764,7 +735,7 @@ index 0000000000000000000000000000000000000000..b5e6fd62a03977e3403b7bb717b42381
 +}
 diff --git a/internal/gateway/claude_output_limit_test.go b/internal/gateway/claude_output_limit_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..73c39fc6692e9a2112dafd92981613088ac2c6ad
+index 000000000..73c39fc66
 --- /dev/null
 +++ b/internal/gateway/claude_output_limit_test.go
 @@ -0,0 +1,181 @@
@@ -950,10 +921,10 @@ index 0000000000000000000000000000000000000000..73c39fc6692e9a2112dafd9298161308
 +	}
 +}
 diff --git a/internal/gateway/claude_persist.go b/internal/gateway/claude_persist.go
-index 586365adaee05d9a7f33293476fa6b37122e4892..58e1fe3a85794cb622066ebac0c5bfad8f1ffb4f 100644
+index 436f7f863..971334475 100644
 --- a/internal/gateway/claude_persist.go
 +++ b/internal/gateway/claude_persist.go
-@@ -63,6 +63,8 @@ type shelfEntry struct {
+@@ -66,6 +66,8 @@ type shelfEntry struct {
  	BackMsg    string          `json:"backMsg,omitempty"`
  	Told       string          `json:"told,omitempty"`
  	Started    time.Time       `json:"started,omitzero"`
@@ -962,26 +933,26 @@ index 586365adaee05d9a7f33293476fa6b37122e4892..58e1fe3a85794cb622066ebac0c5bfad
  	Tools      []string        `json:"tools,omitempty"`
  	At         time.Time       `json:"at"`
  	Until      time.Time       `json:"until,omitzero"` // set for a session kept till a limit resets (keepForReset)
-@@ -129,7 +131,7 @@ func (b *subscriptionBridge) keepShelf() {
+@@ -133,7 +135,7 @@ func (b *subscriptionBridge) keepShelf() {
  		e := shelfEntry{Session: s.session, Sessions: s.sessions, Owner: s.owner, Conv: s.conv, Key: s.key,
  			Behind: s.behind, BehindTurn: s.behindTurn, BehindLine: s.behindLine, BehindMsg: s.behindMsg,
  			BackKey: s.backKey, BackLine: s.backLine, BackMsg: s.backMsg, Told: s.told, Started: s.started,
--			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean,
-+			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean, OriginLine: s.originLine, OriginMsg: s.originMsg,
+-			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean, OneOff: s.oneOff,
++			At: s.at, Until: s.until, TUI: s.tui, Appended: s.appended, Lean: s.lean, OneOff: s.oneOff, OriginLine: s.originLine, OriginMsg: s.originMsg,
  			Cache: shelfEntryCache{s.cachePrefix.count, s.cachePrefix.floor, s.cachePrefix.ttl}}
  		lines, seq := s.savedLines()
  		for id, l := range newestLines(lines, linesMost) {
-@@ -235,7 +237,7 @@ func (e shelfEntry) saved() *savedSession {
+@@ -239,7 +241,7 @@ func (e shelfEntry) saved() *savedSession {
  	s := &savedSession{session: e.Session, sessions: e.Sessions, owner: e.Owner, conv: e.Conv, key: e.Key,
  		behind: e.Behind, behindTurn: e.BehindTurn, behindLine: e.BehindLine, behindMsg: e.BehindMsg,
  		backKey: e.BackKey, backLine: e.BackLine, backMsg: e.BackMsg, told: e.Told, started: e.Started,
--		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
-+		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, originLine: e.OriginLine, originMsg: e.OriginMsg, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
+-		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, oneOff: e.OneOff, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
++		at: e.At, until: e.Until, tui: e.TUI, appended: e.Appended, lean: e.Lean, oneOff: e.OneOff, originLine: e.OriginLine, originMsg: e.OriginMsg, cachePrefix: cachePrefix{e.Cache.Count, e.Cache.Floor, e.Cache.TTL}}
  	// a line with no uuid has no place to cut at, and a count below its
  	// lines' is a misreading: neither is taken
  	for _, l := range e.Lines {
 diff --git a/internal/gateway/claude_resume_test.go b/internal/gateway/claude_resume_test.go
-index 1231a6644441d6c9c4c0afc781fa95fe02351359..23a6e087a5278d4922579b10696551870d83bb2c 100644
+index a5bdc73a4..497206170 100644
 --- a/internal/gateway/claude_resume_test.go
 +++ b/internal/gateway/claude_resume_test.go
 @@ -61,6 +61,7 @@ func newScriptHarness(t *testing.T, reply, start string) *resumeHarness {
@@ -993,24 +964,22 @@ index 1231a6644441d6c9c4c0afc781fa95fe02351359..23a6e087a5278d4922579b1069655187
  echo "args $*" > $log
  sid=s$$
 diff --git a/internal/gateway/claude_subscription.go b/internal/gateway/claude_subscription.go
-index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb37453498e499 100644
+index f1a600180..b27af6b2f 100644
 --- a/internal/gateway/claude_subscription.go
 +++ b/internal/gateway/claude_subscription.go
-@@ -342,8 +342,11 @@ type subscriptionRun struct {
- 	// --effort) or was told since (setEffort, setTUIEffort); "" is Claude
- 	// Code's own. ownEffort is the one it started at, which an
- 	// interactive run asks at by itself.
--	effort    string
--	ownEffort string
-+	effort        string
-+	ownEffort     string
+@@ -350,7 +350,10 @@ type subscriptionRun struct {
+ 	ownEffort string
+ 	// fast: its Claude Code runs in its fast mode, as it started (fastMode
+ 	// in its --settings) or was told since (setFast)
+-	fast bool
++	fast          bool
 +	outputLimit   int
 +	outputStart   int
 +	outputDefault string
  
  	// loginVersion is the credential the run's account had when it
  	// started (provider.ClaudeLoginVersion), which a refusal it reports is
-@@ -1247,25 +1250,15 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+@@ -1336,25 +1339,15 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
  		// the whole session (Claude Code 2.1.316), so the branch was -p,
  		// and its prompt not the one the run's interactive mode had
  		// cached (bbfatx on X)
@@ -1039,7 +1008,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  		}
  	}
  	// The interactive mode's caller instructions go after Claude Code's own
-@@ -1405,6 +1398,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+@@ -1494,6 +1487,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
  		cleanup()
  		return nil, nil, err
  	}
@@ -1047,7 +1016,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	if req.clientCache != nil && !tui {
  		// the client's marks take the place of Claude Code's own; the
  		// interactive mode is pasted the words without them, and keeps
-@@ -1428,7 +1422,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+@@ -1517,7 +1511,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
  			env = append(env, "CLAUDE_CODE_EXTRA_BODY="+claudeExtraBody(startSafeguards(req.Safeguards), ""))
  		}
  		guard = filepath.Join(tmp, "guard.json")
@@ -1056,15 +1025,15 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  			env = append(env, claudetui.GuardEnv+"="+guard)
  		} else {
  			guard = ""
-@@ -1491,6 +1485,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
- 		run.guard = guard
+@@ -1581,6 +1575,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
  	}
  	run.ownEffort = req.Effort
+ 	run.fast = req.claudeFast
 +	run.outputDefault, run.outputLimit, run.outputStart = outputDefault, outputLimit, outputLimit
  	run.allowed = allowedTools(req)
  	if user, _ := ownerAccount(owner); user != "" {
  		run.loginVersion = provider.ClaudeLoginVersion(user)
-@@ -1575,6 +1570,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+@@ -1665,6 +1660,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
  		run.abort()
  		return nil, nil, err
  	}
@@ -1072,7 +1041,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	if from != nil {
  		// the session is the run's now: its file goes when the run does,
  		// unless the run is shelved in turn; a branch's is the copy cut
-@@ -1593,8 +1589,26 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+@@ -1683,8 +1679,26 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
  		run.fromKey = from.key
  		run.inherit(lines, seq)
  		run.mu.Unlock()
@@ -1100,7 +1069,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	if err := run.tell(line); err != nil {
  		run.abort()
  		return nil, nil, err
-@@ -1879,7 +1893,7 @@ func safeguardsKept(raw json.RawMessage) []byte {
+@@ -1969,7 +1983,7 @@ func safeguardsKept(raw json.RawMessage) []byte {
  	return b
  }
  
@@ -1109,7 +1078,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  // It does not change the VPS's permission state.
  // A CLI unable to acknowledge the update is discarded by the caller; its old
  // context must never be used for another turn. The client's approval still
-@@ -1887,6 +1901,9 @@ func safeguardsKept(raw json.RawMessage) []byte {
+@@ -1977,6 +1991,9 @@ func safeguardsKept(raw json.RawMessage) []byte {
  func (r *subscriptionRun) setSafeguards(req *Request) error {
  	r.settingsMu.Lock()
  	defer r.settingsMu.Unlock()
@@ -1119,7 +1088,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	tail := req.cacheTail()
  	if r.tui {
  		tail = "" // its own marks, not the client's (startRun)
-@@ -1947,10 +1964,10 @@ func (r *subscriptionRun) guardLive() bool {
+@@ -2037,10 +2054,10 @@ func (r *subscriptionRun) guardLive() bool {
  }
  
  // guardBody is a guard file: the extra body the run's Claude Code is to
@@ -1132,7 +1101,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	body := map[string]any{}
  	if len(safeguards) > 0 {
  		body["safeguards"] = safeguards
-@@ -1958,6 +1975,9 @@ func guardBody(safeguards json.RawMessage, effort string) string {
+@@ -2048,6 +2065,9 @@ func guardBody(safeguards json.RawMessage, effort string) string {
  	if effort != "" {
  		body["effort"] = effort
  	}
@@ -1142,7 +1111,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	b, _ := json.Marshal(body)
  	return string(b)
  }
-@@ -1968,7 +1988,7 @@ func (r *subscriptionRun) tellGuard(safeguards json.RawMessage, effort string) e
+@@ -2058,7 +2078,7 @@ func (r *subscriptionRun) tellGuard(safeguards json.RawMessage, effort string) e
  	if effort == r.ownEffort {
  		effort = ""
  	}
@@ -1151,7 +1120,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  }
  
  // writeGuard replaces the guard file with body whole: the tap reads it as
-@@ -2270,6 +2290,12 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
+@@ -2360,6 +2380,12 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
  		<-rewinding
  	}
  	if err := run.setSafeguards(req); err != nil {
@@ -1164,7 +1133,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  		run.abortFor("its safeguards could not be set for the next turn: " + err.Error())
  		return nil, nil
  	}
-@@ -2638,6 +2664,13 @@ func (r *subscriptionRun) setTUIEffort(effort string) error {
+@@ -2773,6 +2799,13 @@ func (r *subscriptionRun) setTUIEffort(effort string) error {
  // of its runs (aside).
  func (b *subscriptionBridge) retire(owner string, req *Request) {
  	keys := conversationKeys(owner, req.Messages)
@@ -1178,7 +1147,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	var drop []*subscriptionRun
  	b.mu.Lock()
  	for key, run := range b.idle {
-@@ -2941,9 +2974,12 @@ type savedSession struct {
+@@ -3145,9 +3178,12 @@ type savedSession struct {
  	// retryBranch uses them to choose the latest matching saved turn
  	told    string
  	started time.Time
@@ -1194,8 +1163,8 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	// until, when set, is when it is let go, in place of idleLongest
  	// after at: a session kept past a turn refused for the account's
  	// limit waits for the limit to reset (keepForReset, #6292)
-@@ -3086,16 +3122,16 @@ func (s *savedSession) savedLines() (map[string]callLine, int) {
- func (b *subscriptionBridge) shelve(run *subscriptionRun) {
+@@ -3297,16 +3333,16 @@ func (s *savedSession) savedLines() (map[string]callLine, int) {
+ func (b *subscriptionBridge) shelve(run *subscriptionRun, oneOff bool) {
  	run.mu.Lock()
  	sid, sessions, rewound, replied, tools := run.sessionID, run.sessions, run.rewound, run.replied, maps.Clone(run.tools)
 +	lastLine, lastMsg := run.lastLine, run.lastMsg
@@ -1204,8 +1173,8 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  		return
  	}
  	key := run.idleKey
--	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: run.convKey, key: key, behind: run.behindKey, loose: run.loose, tools: tools, at: run.idleAt, cachePrefix: run.cachePrefix, appended: run.appended, lean: run.lean}
-+	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: run.convKey, key: key, behind: run.behindKey, loose: run.loose, tools: tools, at: run.idleAt, cachePrefix: run.cachePrefix, appended: run.appended, lean: run.lean, tui: run.tui, originLine: lastLine, originMsg: lastMsg}
+-	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: run.convKey, key: key, behind: run.behindKey, loose: run.loose, tools: tools, at: run.idleAt, cachePrefix: run.cachePrefix, appended: run.appended, lean: run.lean, oneOff: oneOff}
++	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: run.convKey, key: key, behind: run.behindKey, loose: run.loose, tools: tools, at: run.idleAt, cachePrefix: run.cachePrefix, appended: run.appended, lean: run.lean, tui: run.tui, oneOff: oneOff, originLine: lastLine, originMsg: lastMsg}
  	s.lines, s.lineSeq = run.keptLines()
 -	if run.tui {
 -		s.behindLine, s.behindMsg = run.behindLine, run.behindMsg
@@ -1215,7 +1184,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  		s.behindTurn = run.behindTurn
  	}
  	if old := b.shelf[key]; old != nil {
-@@ -3264,10 +3300,10 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession
+@@ -3497,10 +3533,10 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession
  func (s *savedSession) cutBehind() bool {
  	var cut string
  	var err error
@@ -1229,7 +1198,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	}
  	if err != nil {
  		log.Printf("claude: a saved session couldn't be cut before the side question its run answered (%v); a new Claude Code is told the whole conversation", err)
-@@ -3278,6 +3314,7 @@ func (s *savedSession) cutBehind() bool {
+@@ -3511,6 +3547,7 @@ func (s *savedSession) cutBehind() bool {
  	lines = linesIn(lines, s.sessions, cut) // the side question's own were cut off
  	s.mu.Lock()
  	s.session, s.lines = cut, lines
@@ -1237,7 +1206,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  	s.mu.Unlock()
  	return true
  }
-@@ -3598,7 +3635,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
+@@ -3831,7 +3868,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
  		// the turn as the run took it: past Claude Code's local reply,
  		// a cancelled user message is in it (#3808)
  		key, since := turnFrom(req, owner, backKey)
@@ -1246,8 +1215,8 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  		foundEnded = nil
  		foundShelved = nil
  		if gone {
-@@ -3660,6 +3697,30 @@ func (r *subscriptionRun) replyBegun(msg string) {
- 	r.mu.Unlock()
+@@ -4015,6 +4052,30 @@ func (r *subscriptionRun) replyWritten() bool {
+ 	}
  }
  
 +// copyBranch makes the saved branch independent before its source run can end.
@@ -1277,7 +1246,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  // branchAt is a branch of the run's session cut after its line at, as far
  // as the last line of its reply msg (cutReply), for a turn of its
  // conversation told since: the copy is made now, before the run is let go
-@@ -3680,7 +3741,7 @@ func (r *subscriptionRun) branchAt(at, msg, owner string, since []Message) *save
+@@ -4035,7 +4096,7 @@ func (r *subscriptionRun) branchAt(at, msg, owner string, since []Message) *save
  		return nil
  	}
  	log.Printf("claude: the conversation's next turn goes on in a branch of its interactive run's session, cut before the side question it answered since")
@@ -1286,7 +1255,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  }
  
  // cutWait is how long cutSession waits for the line it cuts after to be
-@@ -4679,6 +4740,7 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
+@@ -5039,6 +5100,7 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
  		"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SSE_PORT": true,
  		"CLAUDE_CODE_OAUTH_TOKEN": true, "CLAUDE_CODE_PROMPT_CACHE_TTL": true, "FORCE_PROMPT_CACHING_5M": true,
  		"CLAUDE_CODE_EXTRA_BODY": true, "ANTHROPIC_BETAS": true, "CLAUDE_CODE_DISABLE_ARTIFACT": true,
@@ -1294,7 +1263,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  		// a bridge run talks only to magpie's own --strict-mcp-config helper
  		// (client tools, advisor, web_search, web_fetch); a shell-level
  		// MCP_TOOL_TIMEOUT set for the user's own MCP servers would cut off
-@@ -4716,7 +4778,9 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
+@@ -5076,7 +5138,9 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
  		// the marks magpie puts in the first message (renderClaudePrompt,
  		// Request.cacheTTL) are the same: Anthropic refuses a 1h mark after
  		// a 5m one
@@ -1305,7 +1274,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  }
  
  // claudeQuietVars are the variables that keep Claude Code from fetching
-@@ -5072,7 +5136,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
+@@ -5462,7 +5526,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
  		// writing every message after its calls are answered). Claude Code
  		// goes on once its calls' results are in, so the next message, or
  		// the turn's result, ends the reply.
@@ -1314,7 +1283,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  			inside = true // the answer is the next message's, or the result's
  		} else if why == "refusal" && !theirs {
  			// the attempt Claude Code retracts: its held words go with it
-@@ -8893,6 +8957,15 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
+@@ -9399,6 +9463,15 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
  			// it ended while it waited, or can't take the results: a new
  			// one is told the whole conversation, and the log, and what a
  			// later request is told of it (whyLost), say why
@@ -1330,7 +1299,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  			run.abortFor(err.Error())
  			run, how = nil, runExpired+": "+err.Error()
  		}
-@@ -8905,7 +8978,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
+@@ -9411,7 +9484,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
  		}
  		log.Printf("%s on %s: tool results %s", name, model, how)
  	}
@@ -1340,7 +1309,7 @@ index c2aaeceee6258542767e451c2a0e1fbf8cb307ee..06829663192a67e5203fca0feacb3745
  		if req.branch, why = s.subscription.branch(req, owner); req.branch == nil && why != "" {
  			// what the match was, never what was said
 diff --git a/internal/gateway/claude_subscription_remap_test.go b/internal/gateway/claude_subscription_remap_test.go
-index 253c71b9101395a03695270921c4200236ec872c..b63487cc5b620ab917c2a96cbf91eff6f133f1a6 100644
+index 253c71b91..b63487cc5 100644
 --- a/internal/gateway/claude_subscription_remap_test.go
 +++ b/internal/gateway/claude_subscription_remap_test.go
 @@ -70,6 +70,7 @@ func (h *remapHarness) says(run *subscriptionRun, text string) {
@@ -1352,7 +1321,7 @@ index 253c71b9101395a03695270921c4200236ec872c..b63487cc5b620ab917c2a96cbf91eff6
  	h.mu.Unlock()
  	h.b.mu.Lock()
 diff --git a/internal/gateway/claude_subscription_rewind_test.go b/internal/gateway/claude_subscription_rewind_test.go
-index 1170bb5f0dfdcd8441e07849dff2a9460f47aca6..8a3ea0368210e8d34fecb772d9329d85ae126964 100644
+index 1170bb5f0..88f3f3e99 100644
 --- a/internal/gateway/claude_subscription_rewind_test.go
 +++ b/internal/gateway/claude_subscription_rewind_test.go
 @@ -42,7 +42,11 @@ while read -r line; do
@@ -1396,7 +1365,7 @@ index 1170bb5f0dfdcd8441e07849dff2a9460f47aca6..8a3ea0368210e8d34fecb772d9329d85
 +	run.sessionID = "restored"
 +	run.mu.Unlock()
 +	b.mu.Lock()
-+	b.shelve(run)
++	b.shelve(run, false)
 +	// Old shelf records have no origin metadata; print still has a real input UUID.
 +	b.shelf[run.idleKey].originLine, b.shelf[run.idleKey].originMsg = "", ""
 +	delete(b.idle, run.idleKey)
@@ -1427,7 +1396,7 @@ index 1170bb5f0dfdcd8441e07849dff2a9460f47aca6..8a3ea0368210e8d34fecb772d9329d85
  // go, as every run given up on was: the resend is told the conversation in
  // a new one.
 diff --git a/internal/gateway/claude_subscription_test.go b/internal/gateway/claude_subscription_test.go
-index 7c460908279b1ac38ba2c8fcafbb05a57db585b9..7cbc604dce49cbac3608a8dc5e6f24ab7d2f94c8 100644
+index 9e1d33727..a5e2bb533 100644
 --- a/internal/gateway/claude_subscription_test.go
 +++ b/internal/gateway/claude_subscription_test.go
 @@ -542,12 +542,17 @@ func TestClaudeRunLetGoWhenTheConversationMovedOn(t *testing.T) {
@@ -1452,7 +1421,7 @@ index 7c460908279b1ac38ba2c8fcafbb05a57db585b9..7cbc604dce49cbac3608a8dc5e6f24ab
  	}
  }
 diff --git a/internal/gateway/claude_tool_result_text_test.go b/internal/gateway/claude_tool_result_text_test.go
-index f02303a3f652dea46d6f34ab9b1bc4d7353c08fa..0af37c78943a99dd5a553cdb864f43276c7ada82 100644
+index f02303a3f..0af37c789 100644
 --- a/internal/gateway/claude_tool_result_text_test.go
 +++ b/internal/gateway/claude_tool_result_text_test.go
 @@ -112,8 +112,11 @@ func continuingIn(t *testing.T, proto provider.Protocol, body string) (mcpToolRe
@@ -1469,7 +1438,7 @@ index f02303a3f652dea46d6f34ab9b1bc4d7353c08fa..0af37c78943a99dd5a553cdb864f4327
  	t.Cleanup(func() { b.abortAll(); stdin.Close(); input.Close(); output.Close(); stdout.Close() })
  	go run.readOutput(stdout)
 diff --git a/internal/gateway/claude_tui_effort_test.go b/internal/gateway/claude_tui_effort_test.go
-index 76e9b186eb473678d03bde54a30727d13b09b083..6289613ae2eee2f5dde89bf84b1c34925ac6f0c6 100644
+index 76e9b186e..6289613ae 100644
 --- a/internal/gateway/claude_tui_effort_test.go
 +++ b/internal/gateway/claude_tui_effort_test.go
 @@ -82,7 +82,7 @@ func TestClaudeTUIEffortChangeGoesOnInItsRun(t *testing.T) {
@@ -1482,7 +1451,7 @@ index 76e9b186eb473678d03bde54a30727d13b09b083..6289613ae2eee2f5dde89bf84b1c3492
  	}
  }
 diff --git a/internal/gateway/claude_tui_guard_test.go b/internal/gateway/claude_tui_guard_test.go
-index cd15e15f5a8c49ca3e6a09628b23b8162e6565ac..73365d7f2495e6b9b911e204f0797747401aa9aa 100644
+index a74a323dd..3bef70784 100644
 --- a/internal/gateway/claude_tui_guard_test.go
 +++ b/internal/gateway/claude_tui_guard_test.go
 @@ -42,7 +42,9 @@ func guardClaude(t *testing.T) string {
@@ -1526,6 +1495,3 @@ index cd15e15f5a8c49ca3e6a09628b23b8162e6565ac..73365d7f2495e6b9b911e204f0797747
  		var id string
  		id, text = guardTurn(t, s, conv, g)
  		if n == 3 {
--- 
-2.56.0
-

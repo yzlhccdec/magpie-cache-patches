@@ -1,40 +1,14 @@
-From 5876f8178fb536e203d40b37be5182fc0a5015ce Mon Sep 17 00:00:00 2001
+From f507084043918c55ae68bda18dd98004928bc265 Mon Sep 17 00:00:00 2001
 From: yizhuolin <yizhuolin@i-calorie.com>
 Date: Thu, 3 Dec 2026 20:26:15 +0800
-Subject: [PATCH 2/3] =?UTF-8?q?fix:=20=E4=BF=9D=E7=95=99=20Claude=20?=
- =?UTF-8?q?=E5=8E=9F=E7=94=9F=E7=BB=AD=E6=8E=A5=E8=BE=B9=E7=95=8C=E5=92=8C?=
- =?UTF-8?q?=E8=B0=83=E7=94=A8=E7=B4=A2=E5=BC=95=EF=BC=8C=E6=81=A2=E5=A4=8D?=
- =?UTF-8?q?=20Codex=20=E9=9A=90=E8=97=8F=E5=AE=A1=E6=89=B9=E8=B7=AF?=
- =?UTF-8?q?=E7=94=B1?=
+Subject: [PATCH] =?UTF-8?q?fix:=20=E4=BF=9D=E7=95=99=20Claude=20=E5=8E=9F?=
+ =?UTF-8?q?=E7=94=9F=E7=BB=AD=E6=8E=A5=E8=BE=B9=E7=95=8C=E5=92=8C=E8=B0=83?=
+ =?UTF-8?q?=E7=94=A8=E7=B4=A2=E5=BC=95?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-取消、限额和忙碌重试后，按原生会话实际续接的整轮后缀保留回复
-边界；输出上限重启时继承副本内已有的工具调用行及序号。显式
-配置的 Codex 隐藏审批模型可走组和路由，不进入普通模型目录。
-同步修复手工 run 的限额夹具与恢复测试对随机 UUID 的误匹配。
-
-验收（macOS，隔离 HOME/PATH，-tags nogui -count=1 -timeout 45m；
-以下为顶层 PASS/FAIL/SKIP，日志在 ~/tmp/magpie-cache-port-5490）：
-- claudetui、provider 整包：87/0/0、2531/0/80。
-- provider -run 'TestGroupKeepsCodexHiddenReviewer|TestGroup'：46/0/0；
-  gateway -run Codex：531/0/2；另跑八个夹具用例：8/0/0。
-- gateway -run 'Claude|Tap|Shelf|Shelve|Subscription|Rewrite|Supersede|ToolSearch|ToolResult|Resume|Remap|Rewind|Codex'：1063/1/4。
-  TestClaudeCodeTemporaryAuthErrorIsAskedAgain 在 3d013655d 同机同命令
-  同样报未重试。基线随后在 TestToolSearchLoadKeepsTheRun 的旧夹具
-  panic；修复后此用例通过。见 r2-accept-gateway.log 和 r2-baseline-gateway.log。
-- Linux/amd64（CGO_ENABLED=0）go vet -tags nogui 三包通过；
-  gofmt -l 及 git diff --check 无输出。
-
-新回归测试：无修复时 2 个测试的 5 个子用例均失败（丢旧调用行
-或无回滚边界），恢复修复后 5/5 通过。日志：
-/Users/yizhuolin/tmp/magpie-cache-port-5490/r2-new-unfixed.log
-/Users/yizhuolin/tmp/magpie-cache-port-5490/r2-new-fixed.log
-
-Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- docs/subsystems/gateway-routing.md            |  7 ++
  internal/gateway/claude_output_limit_test.go  | 87 +++++++++++++++++++
  internal/gateway/claude_persist.go            |  5 +-
  internal/gateway/claude_resume_test.go        | 17 +++-
@@ -43,28 +17,10 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
  .../claude_subscription_rewrite_test.go       |  2 +
  .../claude_subscription_supersede_test.go     |  3 +-
  .../claude_subscription_toolsearch_test.go    |  7 +-
- internal/provider/group.go                    |  4 +-
- internal/provider/group_codex_review_test.go  | 57 ++++++++++++
- 11 files changed, 272 insertions(+), 11 deletions(-)
- create mode 100644 internal/provider/group_codex_review_test.go
+ 8 files changed, 206 insertions(+), 9 deletions(-)
 
-diff --git a/docs/subsystems/gateway-routing.md b/docs/subsystems/gateway-routing.md
-index 2dafd5e5cb1b6ada64e313fd54682815047a9cd0..9e1d21c9600248725a1b1669d95253e12265d927 100644
---- a/docs/subsystems/gateway-routing.md
-+++ b/docs/subsystems/gateway-routing.md
-@@ -5621,3 +5621,10 @@ go test -tags nogui ./internal/provider -run 'TestGroup|TestCodexCreditsSwitch|T
- 
- The gateway's `TestMain` gives the package a home of its own, so these tests
- never read real providers or accounts.
-+
-+## Local hidden-review routing compatibility
-+
-+`unpicked` allows `codexOwnHidden` models through an explicitly configured
-+group or route even when Codex has selected chat models. The hidden reviewer
-+stays out of the catalog, other providers keep normal selection checks, and
-+explicit model disables still apply (`group_codex_review_test.go`).
 diff --git a/internal/gateway/claude_output_limit_test.go b/internal/gateway/claude_output_limit_test.go
-index 73c39fc6692e9a2112dafd92981613088ac2c6ad..2697bf7b1228fcf0cbedc5f9efc8444637f1045d 100644
+index 73c39fc66..2697bf7b1 100644
 --- a/internal/gateway/claude_output_limit_test.go
 +++ b/internal/gateway/claude_output_limit_test.go
 @@ -84,6 +84,93 @@ func TestClaudeOutputLimitRaisedAtToolResultPreservesSession(t *testing.T) {
@@ -162,10 +118,10 @@ index 73c39fc6692e9a2112dafd92981613088ac2c6ad..2697bf7b1228fcf0cbedc5f9efc84446
  	for _, schema := range []bool{false, true} {
  		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 diff --git a/internal/gateway/claude_persist.go b/internal/gateway/claude_persist.go
-index 58e1fe3a85794cb622066ebac0c5bfad8f1ffb4f..9be822e06a3d3c8b5e11b0199c35cbef6663bf39 100644
+index 971334475..c95781133 100644
 --- a/internal/gateway/claude_persist.go
 +++ b/internal/gateway/claude_persist.go
-@@ -442,7 +442,10 @@ func (b *subscriptionBridge) keepBeforeTurn(run *subscriptionRun, req *Request,
+@@ -446,7 +446,10 @@ func (b *subscriptionBridge) keepBeforeTurn(run *subscriptionRun, req *Request,
  	}
  	now := time.Now()
  	s := &savedSession{session: cut, sessions: sessions, owner: owner, conv: conv, key: key, tools: tools,
@@ -178,7 +134,7 @@ index 58e1fe3a85794cb622066ebac0c5bfad8f1ffb4f..9be822e06a3d3c8b5e11b0199c35cbef
  	if lines, seq := run.keptLines(); len(lines) > 0 {
  		s.lines, s.lineSeq = linesIn(lines, sessions, cut), seq
 diff --git a/internal/gateway/claude_resume_test.go b/internal/gateway/claude_resume_test.go
-index 23a6e087a5278d4922579b10696551870d83bb2c..fc5527098c0c722d52b56266a07aec942d373a2e 100644
+index 497206170..eb2f943e9 100644
 --- a/internal/gateway/claude_resume_test.go
 +++ b/internal/gateway/claude_resume_test.go
 @@ -2,6 +2,7 @@ package gateway
@@ -213,10 +169,10 @@ index 23a6e087a5278d4922579b10696551870d83bb2c..fc5527098c0c722d52b56266a07aec94
  	if len(h.s.subscription.shelf) != 1 {
  		// the conversation that waited longest after A was let go in turn
 diff --git a/internal/gateway/claude_subscription.go b/internal/gateway/claude_subscription.go
-index 06829663192a67e5203fca0feacb37453498e499..c4fa786162cb91ec291798988e3d6d52efc34ae9 100644
+index b27af6b2f..e911750d2 100644
 --- a/internal/gateway/claude_subscription.go
 +++ b/internal/gateway/claude_subscription.go
-@@ -1576,7 +1576,9 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
+@@ -1666,7 +1666,9 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model,
  		// unless the run is shelved in turn; a branch's is the copy cut
  		// for it
  		from.taken()
@@ -227,7 +183,7 @@ index 06829663192a67e5203fca0feacb37453498e499..c4fa786162cb91ec291798988e3d6d52
  		// A tool branch may start partway through the turn. Its initial
  		// file length is a checkpoint only for the suffix it actually serves.
  		if req.replayed || len(since) != len(from.since) {
-@@ -3741,7 +3743,19 @@ func (r *subscriptionRun) branchAt(at, msg, owner string, since []Message) *save
+@@ -4096,7 +4098,19 @@ func (r *subscriptionRun) branchAt(at, msg, owner string, since []Message) *save
  		return nil
  	}
  	log.Printf("claude: the conversation's next turn goes on in a branch of its interactive run's session, cut before the side question it answered since")
@@ -248,7 +204,7 @@ index 06829663192a67e5203fca0feacb37453498e499..c4fa786162cb91ec291798988e3d6d52
  }
  
  // cutWait is how long cutSession waits for the line it cuts after to be
-@@ -8963,6 +8977,8 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
+@@ -9469,6 +9483,8 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
  					if copyErr := req.branch.copyBranch(); copyErr != nil {
  						log.Printf("claude: output-limit restart could not preserve its session: %v", copyErr)
  						req.branch = nil
@@ -258,10 +214,10 @@ index 06829663192a67e5203fca0feacb37453498e499..c4fa786162cb91ec291798988e3d6d52
  				}
  			}
 diff --git a/internal/gateway/claude_subscription_busy_retry_test.go b/internal/gateway/claude_subscription_busy_retry_test.go
-index d7ca0fecfc90b31dfd6e92cebe1d571dc3997033..13015f1520bebbf2404bb46a390dc0b3c6af0c42 100644
+index cbf8b7a6c..da53e7836 100644
 --- a/internal/gateway/claude_subscription_busy_retry_test.go
 +++ b/internal/gateway/claude_subscription_busy_retry_test.go
-@@ -465,3 +465,77 @@ func TestClaudeCancelledColdReplayIsNotShelved(t *testing.T) {
+@@ -466,3 +466,77 @@ func TestClaudeCancelledColdReplayIsNotShelved(t *testing.T) {
  		t.Fatal("reconstructed history was kept as a cancellation checkpoint")
  	}
  }
@@ -340,7 +296,7 @@ index d7ca0fecfc90b31dfd6e92cebe1d571dc3997033..13015f1520bebbf2404bb46a390dc0b3
 +	}
 +}
 diff --git a/internal/gateway/claude_subscription_rewrite_test.go b/internal/gateway/claude_subscription_rewrite_test.go
-index 91534568e6937498f716fdc8275f90b887d9b4f7..962dd4637b0d479a53ed528d18f6c82049cefb0f 100644
+index 91534568e..962dd4637 100644
 --- a/internal/gateway/claude_subscription_rewrite_test.go
 +++ b/internal/gateway/claude_subscription_rewrite_test.go
 @@ -55,6 +55,7 @@ func TestRunLetGoWhenTheClientRewroteTheConversation(t *testing.T) {
@@ -360,7 +316,7 @@ index 91534568e6937498f716fdc8275f90b887d9b4f7..962dd4637b0d479a53ed528d18f6c820
  		b.runs[run.token] = run
  		b.mu.Unlock()
 diff --git a/internal/gateway/claude_subscription_supersede_test.go b/internal/gateway/claude_subscription_supersede_test.go
-index 80d570c8cef6206822b205a77967c159b07a6ec9..19f80f7c36d711a6b6d3a9cb719bfd94690f29e5 100644
+index 80d570c8c..19f80f7c3 100644
 --- a/internal/gateway/claude_subscription_supersede_test.go
 +++ b/internal/gateway/claude_subscription_supersede_test.go
 @@ -54,7 +54,8 @@ func (h *supersedeHarness) says(run *subscriptionRun, text string) {
@@ -374,7 +330,7 @@ index 80d570c8cef6206822b205a77967c159b07a6ec9..19f80f7c36d711a6b6d3a9cb719bfd94
  	b.runs[run.token] = run
  	b.mu.Unlock()
 diff --git a/internal/gateway/claude_subscription_toolsearch_test.go b/internal/gateway/claude_subscription_toolsearch_test.go
-index f7a232afa8098e696375d73cdecaae8cfa5e5c7f..fa90acce365088191cd285c018277be212e3b5fa 100644
+index f7a232afa..fa90acce3 100644
 --- a/internal/gateway/claude_subscription_toolsearch_test.go
 +++ b/internal/gateway/claude_subscription_toolsearch_test.go
 @@ -6,6 +6,7 @@ import (
@@ -405,85 +361,3 @@ index f7a232afa8098e696375d73cdecaae8cfa5e5c7f..fa90acce365088191cd285c018277be2
  		{"name":"ToolSearch","input_schema":{"type":"object"}},
  		{"name":"WebFetch","description":"fetch a page","input_schema":{"type":"object","properties":{"url":{"type":"string"}}}},
  		{"name":"DeferredToolPlaceholder","input_schema":{"type":"object"},"defer_loading":true}],
-diff --git a/internal/provider/group.go b/internal/provider/group.go
-index 5931975636d82d0359ffb5874acf59865d2490af..6e2f84802bbafcb1fd5d9fdc26bb8a0cd460aa27 100644
---- a/internal/provider/group.go
-+++ b/internal/provider/group.go
-@@ -1895,9 +1895,9 @@ func resolveAlso(entries []Entry, id string, also func(p Provider, model string)
- // model they now said not to serve, and the Routing page strikes it.
- // A provider with no picks still routes a model its list lacks (#2642),
- // and a decision model, never in the catalog, is still a decision
--// group's.
-+// group's. Codex's hidden reviewer likewise cannot be picked in that list.
- func unpicked(find entryOf, p Provider, m string) bool {
--	if len(p.Models) == 0 || find(p.ID, m) >= 0 || p.DecidesModel(m) {
-+	if len(p.Models) == 0 || find(p.ID, m) >= 0 || p.DecidesModel(m) || codexOwnHidden(p, m) {
- 		return false
- 	}
- 	// an id a plugin's model was listed by before is that model's
-diff --git a/internal/provider/group_codex_review_test.go b/internal/provider/group_codex_review_test.go
-new file mode 100644
-index 0000000000000000000000000000000000000000..4abac734065d6707a7ea4e1bdc300af53ecf40c5
---- /dev/null
-+++ b/internal/provider/group_codex_review_test.go
-@@ -0,0 +1,57 @@
-+package provider
-+
-+import (
-+	"slices"
-+	"testing"
-+
-+	"github.com/yetone/magpie/internal/settings"
-+)
-+
-+// A reviewer cannot be selected in Codex's chat-model list. A group
-+// explicitly naming it must still reach the same real approval model.
-+func TestGroupKeepsCodexHiddenReviewer(t *testing.T) {
-+	signIn(t)
-+	if err := SetModels("codex", []string{"gpt-5.5"}); err != nil {
-+		t.Fatal(err)
-+	}
-+	g := Group{ID: "review", Name: "Review", Members: []string{"codex/codex-auto-review"}}
-+	if err := SaveGroup(g); err != nil {
-+		t.Fatal(err)
-+	}
-+	_, ms, ok := FindGroup("group/review")
-+	if !ok || len(ms) != 1 || ms[0].Model != "codex-auto-review" {
-+		t.Fatalf("review group lost its hidden model: %v %v", ok, ms)
-+	}
-+	entries := Catalog()
-+	if !slices.ContainsFunc(entries, func(e Entry) bool { return e.ID == "group/review" }) {
-+		t.Fatal("review group disappeared from the catalog")
-+	}
-+	if slices.ContainsFunc(entries, func(e Entry) bool { return e.ID == "codex/codex-auto-review" }) {
-+		t.Fatal("hidden reviewer leaked into the chat-model list")
-+	}
-+	if _, model, ok := ResolveRoute("codex/codex-auto-review"); !ok || model != "codex-auto-review" {
-+		t.Fatal("the reviewer cannot be resolved as a route")
-+	}
-+	// A real chat-model exclusion and another provider's same name remain excluded.
-+	p, err := Find("codex")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	absent := func(string, string) int { return -1 }
-+	if !unpicked(absent, *p, "gpt-6.1-sol") {
-+		t.Fatal("an unpicked chat model was allowed")
-+	}
-+	relay := Provider{ID: "relay", Models: []string{"gpt-6.1-sol"}}
-+	if !unpicked(absent, relay, "codex-auto-review") {
-+		t.Fatal("another provider's unpicked model was allowed")
-+	}
-+	s := settings.Load()
-+	s.DisabledModels = []string{"codex/codex-auto-review"}
-+	if err := settings.Save(s); err != nil {
-+		t.Fatal(err)
-+	}
-+	_, ms, _ = FindGroup("group/review")
-+	if len(ms) != 0 {
-+		t.Fatal("an explicit model disable was ignored")
-+	}
-+}
--- 
-2.56.0
-

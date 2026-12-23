@@ -1,7 +1,7 @@
-From 69ded05e3b3b33ed9fed1a92eb48a2cbd285ff2b Mon Sep 17 00:00:00 2001
+From 3ab466048680e0c70ac4d9c3f0a402adc2d0e27d Mon Sep 17 00:00:00 2001
 From: yizhuolin <yizhuolin@i-calorie.com>
 Date: Sun, 6 Dec 2026 12:55:55 +0800
-Subject: [PATCH 3/3] =?UTF-8?q?fix:=20=E4=BF=9D=E7=95=99=E9=87=8D=E5=90=AF?=
+Subject: [PATCH] =?UTF-8?q?fix:=20=E4=BF=9D=E7=95=99=E9=87=8D=E5=90=AF?=
  =?UTF-8?q?=E5=90=8E=20Claude=20=E9=87=8D=E8=AF=95=E7=9A=84=E7=BB=AD?=
  =?UTF-8?q?=E6=8E=A5=E8=BE=B9=E7=95=8C?=
 MIME-Version: 1.0
@@ -14,7 +14,7 @@ Content-Transfer-Encoding: 8bit
  2 files changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/internal/gateway/claude_restart_branch_test.go b/internal/gateway/claude_restart_branch_test.go
-index a66db84e5a50cd31401795f78f822b765c096ca2..168dc1aa0826d61c03cd9db2c9c5e8f5941461c0 100644
+index a66db84e5..168dc1aa0 100644
 --- a/internal/gateway/claude_restart_branch_test.go
 +++ b/internal/gateway/claude_restart_branch_test.go
 @@ -132,6 +132,9 @@ func TestClaudeRestartRetryBranches(t *testing.T) {
@@ -28,10 +28,10 @@ index a66db84e5a50cd31401795f78f822b765c096ca2..168dc1aa0826d61c03cd9db2c9c5e8f5
  		t.Fatalf("the retry was told %d messages, want its turn alone", len(got.since))
  	}
 diff --git a/internal/gateway/claude_subscription.go b/internal/gateway/claude_subscription.go
-index c4fa786162cb91ec291798988e3d6d52efc34ae9..0526304a369988a4c6495a6bd53e35db80679387 100644
+index e911750d2..f4253d67f 100644
 --- a/internal/gateway/claude_subscription.go
 +++ b/internal/gateway/claude_subscription.go
-@@ -3670,7 +3670,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
+@@ -3903,7 +3903,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
  			found.discard()
  		}
  		key, since := turnFrom(req, owner, backKey)
@@ -40,6 +40,3 @@ index c4fa786162cb91ec291798988e3d6d52efc34ae9..0526304a369988a4c6495a6bd53e35db
  		foundEnded, foundShelved = nil, s
  	}
  	if found == nil {
--- 
-2.56.0
-
